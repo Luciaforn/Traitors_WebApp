@@ -1,0 +1,1036 @@
+const $ = (id) => document.getElementById(id);
+const SCREENS = [
+  "home",
+  "code-form",
+  "name-form",
+  "lobby",
+  "setup",
+  "waiting",
+  "tasks-phase",
+  "night",
+  "voting",
+  "results",
+];
+
+// sessionStorage permette di testare più giocatori in più schede sullo stesso PC,
+// mentre localStorage offre il pulsante "Rientra in partita" se su smartphone si chiude il browser.
+let session = JSON.parse(sessionStorage.getItem("session") || "null"); // {code, token, name, joined}
+let ws = null;
+let retryTimer = null;
+let clockTimer = null;
+
+let latestState = null;
+let clockSkewSec = 0; // differenza server_now - client_now
+let nightView = "default"; // "tasks" | "allies" | "role" | "notes" | "guests" | "cover" | "host"
+let lastPhase = null;
+let selectedVotes = new Set();
+
+function saveSession(value) {
+  session = value;
+  if (value) {
+    sessionStorage.setItem("session", JSON.stringify(value));
+    if (value.joined && value.code && value.token) {
+      localStorage.setItem("last_party_session", JSON.stringify(value));
+    }
+  } else {
+    sessionStorage.removeItem("session");
+  }
+  updateRejoinButton();
+}
+
+function clearSavedBackupIfMatches(code) {
+  try {
+    const saved = JSON.parse(localStorage.getItem("last_party_session") || "null");
+    if (!code || saved?.code === code) {
+      localStorage.removeItem("last_party_session");
+    }
+  } catch {
+    localStorage.removeItem("last_party_session");
+  }
+  updateRejoinButton();
+}
+
+function updateRejoinButton() {
+  const btn = $("rejoin-btn");
+  if (!btn) return;
+  try {
+    const saved = JSON.parse(localStorage.getItem("last_party_session") || "null");
+    if (!session?.joined && saved?.code && saved?.token) {
+      const labelName = saved.name ? `${saved.name} · ` : "";
+      btn.textContent = `Rientra in partita (${labelName}${saved.code})`;
+      btn.hidden = false;
+      btn.onclick = () => {
+        saveSession(saved);
+        connect(saved.name);
+      };
+      return;
+    }
+  } catch {
+    // ignora JSON corrotto
+  }
+  btn.hidden = true;
+}
+
+function setBodyTheme({ atHome = false, role = null, cover = false, hasHud = false }) {
+  document.body.classList.toggle("at-home", atHome);
+  document.body.classList.toggle("role-traitor", role === "traitor");
+  document.body.classList.toggle("role-loyal", role === "loyal");
+  document.body.classList.toggle("cover-mode", cover);
+  document.body.classList.toggle("has-hud", hasHud);
+  $("hud").hidden = !hasHud;
+}
+
+function show(screen, message = "") {
+  for (const id of SCREENS) $(id).hidden = id !== screen;
+  if (screen === "home" || screen === "code-form" || screen === "name-form") {
+    setBodyTheme({ atHome: screen === "home" });
+  }
+  $("message").textContent = message;
+  if (screen === "code-form" || screen === "name-form") {
+    document.querySelector(`#${screen} input`)?.focus();
+  }
+}
+
+function goHome(message = "", wipeBackup = false) {
+  const oldCode = session?.code;
+  saveSession(null);
+  if (wipeBackup) clearSavedBackupIfMatches(oldCode);
+  latestState = null;
+  lastPhase = null;
+  clearTimeout(retryTimer);
+  const old = ws;
+  ws = null;
+  old?.close();
+  closeDropdown();
+  show("home", message);
+}
+
+function askName(created) {
+  $("code-hint").textContent = created ? "Stanza creata! Codice da condividere:" : "Stai entrando nella stanza";
+  showCode(session.code);
+  show("name-form");
+}
+
+function showCode(code) {
+  for (const el of document.querySelectorAll(".room-code")) el.textContent = code;
+}
+
+async function api(path, options) {
+  let res;
+  try {
+    res = await fetch(path, options);
+  } catch {
+    throw new Error("Impossibile contattare il server.");
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "Qualcosa è andato storto.");
+  return data;
+}
+
+async function withButton(button, action) {
+  button.disabled = true;
+  $("message").textContent = "";
+  try {
+    await action();
+  } catch (err) {
+    $("message").textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function send(message) {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+}
+
+function connect(name) {
+  clearTimeout(retryTimer);
+  const old = ws;
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const socket = (ws = new WebSocket(`${proto}://${location.host}/ws`));
+  old?.close();
+
+  socket.onopen = () =>
+    socket.send(
+      JSON.stringify({
+        type: "join",
+        code: session.code,
+        token: session.token,
+        name: name || session.name || "",
+      })
+    );
+
+  socket.onmessage = (event) => {
+    if (socket !== ws) return;
+    const msg = JSON.parse(event.data);
+    if (msg.type === "joined") {
+      saveSession({ ...session, token: msg.token, name: msg.name || name || session.name, joined: true });
+      $("message").textContent = "";
+    } else if (msg.type === "state") {
+      render(msg);
+    } else if (msg.type === "action_error") {
+      $("message").textContent = msg.message;
+    } else if (msg.type === "error") {
+      if (session?.joined) goHome(msg.message, true);
+      else $("message").textContent = msg.message;
+    }
+  };
+
+  socket.onclose = (event) => {
+    if (socket !== ws) return;
+    ws = null;
+    if (event.code === 4000) {
+      goHome("Partita aperta in un'altra scheda.");
+    } else if (event.code === 4001) {
+      goHome("Sei stato rimosso dalla stanza dall'host.", true);
+    } else if (session?.joined) {
+      $("message").textContent = "Connessione persa, riconnessione in corso…";
+      retryTimer = setTimeout(() => connect(session?.name), 2000);
+    } else {
+      $("message").textContent = "Impossibile contattare il server.";
+    }
+  };
+}
+
+/* === Gestione Countdown & HUD Menu a tendina === */
+
+function formatCountdown(deadlineTs) {
+  if (!deadlineTs) return "Voto 01:00";
+  const nowServer = Date.now() / 1000 + clockSkewSec;
+  const diff = Math.max(0, Math.floor(deadlineTs - nowServer));
+  const hrs = Math.floor(diff / 3600);
+  const mins = Math.floor((diff % 3600) / 60);
+  const secs = diff % 60;
+  const hhmm = latestState?.vote_time || "01:00";
+  if (hrs > 0) {
+    return `⏳ Voto ${hhmm} (-${hrs}h ${String(mins).padStart(2, "0")}m)`;
+  }
+  return `⏳ Voto ${hhmm} (-${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")})`;
+}
+
+function updateHudClock() {
+  if (!latestState) return;
+  if (latestState.phase === "night") {
+    $("hud-timer").textContent = formatCountdown(latestState.voting_deadline_ts);
+  } else if (latestState.phase === "voting") {
+    $("hud-timer").textContent = `🔔 Votazioni (${latestState.voted_count || 0}/${latestState.players.length})`;
+  }
+}
+
+function closeDropdown() {
+  $("menu-dropdown").hidden = true;
+  $("menu-toggle").setAttribute("aria-expanded", "false");
+}
+
+function toggleDropdown() {
+  const dd = $("menu-dropdown");
+  const willOpen = dd.hidden;
+  dd.hidden = !willOpen;
+  $("menu-toggle").setAttribute("aria-expanded", String(willOpen));
+}
+
+$("menu-toggle").onclick = (e) => {
+  e.stopPropagation();
+  toggleDropdown();
+};
+
+document.addEventListener("click", (e) => {
+  if (!$("menu-dropdown").hidden && !$("menu-wrap").contains(e.target)) {
+    closeDropdown();
+  }
+});
+
+function buildMenuItems(state, isHost) {
+  const dd = $("menu-dropdown");
+  dd.replaceChildren();
+
+  const isTraitor = state.role === "traitor";
+  const isCover = nightView === "cover";
+
+  // Etichetta del bottone menu: in modalità copertura non rivela contatori task!
+  if (isCover) {
+    $("menu-label").textContent = "Menu";
+  } else if (isTraitor) {
+    const tasks = state.my_tasks || [];
+    const done = tasks.filter((t) => t.done).length;
+    $("menu-label").textContent = `Menu (${done}/${tasks.length})`;
+  } else {
+    $("menu-label").textContent = "Menu Partita";
+  }
+
+  const items = [];
+  if (isTraitor) {
+    const tasks = state.my_tasks || [];
+    const done = tasks.filter((t) => t.done).length;
+    const alliesCount = (state.fellow_traitors || []).length;
+    items.push({ id: "tasks", label: "📜 Le mie Task", badge: `${done}/${tasks.length}` });
+    items.push({ id: "allies", label: "🗡️ Altri Traditori", badge: `${alliesCount}` });
+    items.push({ id: "role", label: "🎭 Il mio Ruolo" });
+    items.push({ id: "guests", label: "👥 Invitati", badge: `${state.players.length}` });
+  } else {
+    items.push({ id: "role", label: "🏮 Il mio Ruolo" });
+    items.push({ id: "notes", label: "📓 Taccuino Sospetti" });
+    items.push({ id: "guests", label: "👥 Invitati", badge: `${state.players.length}` });
+  }
+
+  items.push({ divider: true });
+  items.push({
+    id: "cover",
+    label: isCover ? "👁️ Mostra di nuovo ruolo" : "👁️ Copri ruolo (Tavolo)",
+  });
+
+  if (isHost) {
+    items.push({ divider: true });
+    items.push({ id: "host", label: "⚙️ Controlli Host" });
+  }
+
+  for (const item of items) {
+    if (item.divider) {
+      const div = document.createElement("div");
+      div.className = "menu-divider";
+      dd.appendChild(div);
+      continue;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "menu-item" + (nightView === item.id ? " active" : "");
+    const span = document.createElement("span");
+    span.textContent = item.label;
+    btn.appendChild(span);
+    if (item.badge) {
+      const b = document.createElement("span");
+      b.className = "badge";
+      b.textContent = item.badge;
+      btn.appendChild(b);
+    }
+    btn.onclick = () => {
+      if (item.id === "cover" && nightView === "cover") {
+        nightView = isTraitor ? "tasks" : "role";
+      } else {
+        nightView = item.id;
+      }
+      closeDropdown();
+      renderNight(latestState);
+    };
+    dd.appendChild(btn);
+  }
+}
+
+/* === Rendering generale dello stato === */
+
+function render(state) {
+  latestState = state;
+  if (typeof state.server_now === "number") {
+    clockSkewSec = state.server_now - Date.now() / 1000;
+  }
+
+  const isHost = state.players.some((p) => p.me && p.host);
+
+  if (state.phase !== lastPhase) {
+    if (state.phase === "night") {
+      nightView = state.role === "traitor" ? "tasks" : "role";
+    }
+    if (state.phase === "voting") {
+      selectedVotes = new Set(state.my_votes || []);
+    }
+    if (state.phase === "tasks") {
+      populateTaskInputs(state.my_submitted_tasks || []);
+    }
+    closeDropdown();
+    lastPhase = state.phase;
+  }
+
+  if (state.phase === "lobby" || state.phase === "setup") {
+    setBodyTheme({ atHome: false });
+    renderLobby(state, isHost);
+    const screen = state.phase === "lobby" ? "lobby" : isHost ? "setup" : "waiting";
+    const entering = $(screen).hidden;
+    if (screen === "setup") renderSetup(state, entering);
+    if (entering) show(screen);
+    return;
+  }
+
+  if (state.phase === "tasks") {
+    setBodyTheme({ atHome: false });
+    renderTasksPhase(state, isHost);
+    if ($("tasks-phase").hidden) show("tasks-phase");
+    return;
+  }
+
+  if (state.phase === "night") {
+    renderNight(state);
+    if ($("night").hidden) show("night");
+    return;
+  }
+
+  if (state.phase === "voting") {
+    setBodyTheme({ atHome: false, role: null, cover: false, hasHud: true });
+    $("menu-wrap").hidden = true;
+    updateHudClock();
+    renderVoting(state, isHost);
+    if ($("voting").hidden) show("voting");
+    return;
+  }
+
+  if (state.phase === "results") {
+    setBodyTheme({ atHome: false, role: state.role, cover: false, hasHud: false });
+    renderResults(state, isHost);
+    if ($("results").hidden) show("results");
+  }
+}
+
+/* === 1. Lobby & Setup === */
+
+let setup = { traitors: 1, tasksPerTraitor: 3, voteTime: "01:00", players: 0 };
+
+function renderLobby(state, isHost) {
+  showCode(state.code);
+  const n = state.players.length;
+  $("count").textContent = `${n} ${n === 1 ? "Invitato" : "Invitati"}`;
+  $("lobby-settings-summary").textContent =
+    `${state.traitors_count} ${state.traitors_count === 1 ? "traditore" : "traditori"} · ` +
+    `${state.tasks_per_traitor} task · voto ore ${state.vote_time}`;
+
+  $("players").replaceChildren(
+    ...state.players.map((p) => {
+      const li = document.createElement("li");
+      const span = document.createElement("span");
+      span.className = "player-row-name";
+      const tags = [p.me && "tu", p.host && "host"].filter(Boolean);
+      span.textContent = p.name + (tags.length ? ` (${tags.join(", ")})` : "");
+      if (!p.online) {
+        const off = document.createElement("span");
+        off.className = "offline-tag";
+        off.textContent = " · standby";
+        span.appendChild(off);
+      }
+      li.appendChild(span);
+
+      if (isHost && !p.host) {
+        const kick = document.createElement("button");
+        kick.type = "button";
+        kick.className = "kick-btn";
+        kick.title = `Rimuovi ${p.name}`;
+        kick.textContent = "✕";
+        kick.onclick = () => send({ type: "kick_player", pid: p.pid });
+        li.appendChild(kick);
+      }
+      return li;
+    })
+  );
+
+  $("open-setup").hidden = !isHost;
+  $("start-from-lobby").hidden = !isHost;
+  $("start-from-lobby").disabled = n < 2;
+}
+
+function renderSetup(state, entering) {
+  setup = {
+    traitors: state.traitors ?? state.traitors_count,
+    tasksPerTraitor: state.tasks_per_traitor,
+    voteTime: state.vote_time,
+    players: state.players.length,
+  };
+  $("total").textContent = `/ ${setup.players}`;
+  if (entering || document.activeElement !== $("traitors")) {
+    $("traitors").value = setup.traitors;
+  }
+  if (entering || document.activeElement !== $("tasks-per-traitor")) {
+    $("tasks-per-traitor").value = setup.tasksPerTraitor;
+  }
+  if (entering || document.activeElement !== $("vote-time")) {
+    $("vote-time").value = setup.voteTime;
+  }
+  $("start-from-setup").disabled = setup.players < 2;
+  checkTraitors();
+}
+
+function checkTraitors() {
+  const text = $("traitors").value.trim();
+  const value = /^\d+$/.test(text) ? Number(text) : 0;
+  const max = setup.players - 1;
+  let error = "";
+  if (max < 1) error = "Servono almeno 2 giocatori.";
+  else if (value < 1 || value > max) {
+    error = max === 1 ? "Con 2 giocatori il traditore può essere solo 1." : `Scegli un numero da 1 a ${max}.`;
+  }
+  $("traitors-error").textContent = error;
+  return error ? null : value;
+}
+
+/* === 2. Fase Creazione Task (1-3 task + bottone Gemini AI) === */
+
+function populateTaskInputs(tasks) {
+  for (let i = 0; i < 3; i++) {
+    $(`task-input-${i}`).value = tasks[i] || "";
+  }
+}
+
+function renderTasksPhase(state, isHost) {
+  const ready = Boolean(state.my_tasks_ready);
+  $("tasks-editor").hidden = ready;
+  $("tasks-waiting").hidden = !ready;
+
+  if (ready) {
+    $("my-submitted-list").replaceChildren(
+      ...(state.my_submitted_tasks || []).map((txt, idx) => {
+        const li = document.createElement("li");
+        li.textContent = `${idx + 1}. ${txt}`;
+        return li;
+      })
+    );
+    const total = state.players.length;
+    const done = state.ready_count || 0;
+    $("tasks-progress").textContent = `Pronti: ${done} / ${total} invitati`;
+
+    const missing = state.players.filter((p) => !p.tasks_ready).map((p) => p.name);
+    $("tasks-missing-names").textContent = missing.length
+      ? `In attesa di: ${missing.join(", ")}`
+      : "Tutti pronti! Assegnazione ruoli…";
+
+    const forceBtn = $("force-start-night");
+    forceBtn.hidden = !isHost;
+    forceBtn.disabled = (state.collected_tasks_count || 0) < 1;
+  }
+}
+
+for (const btn of document.querySelectorAll(".ai-btn")) {
+  btn.onclick = () =>
+    withButton(btn, async () => {
+      const slot = Number(btn.dataset.slot);
+      const oldText = btn.textContent;
+      btn.textContent = "✨ Genero…";
+      try {
+        const currentValues = [0, 1, 2]
+          .map((i) => $(`task-input-${i}`).value.trim())
+          .filter(Boolean);
+        const res = await api("/api/generate-task", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: session?.code, exclude: currentValues }),
+        });
+        $(`task-input-${slot}`).value = res.task || "";
+      } finally {
+        btn.textContent = oldText;
+      }
+    });
+}
+
+$("submit-tasks-btn").onclick = () => {
+  const tasks = [0, 1, 2]
+    .map((i) => $(`task-input-${i}`).value.trim())
+    .filter(Boolean);
+  if (tasks.length < 1) {
+    $("message").textContent = "Inserisci almeno una task (scritta da te o generata con ✨ AI).";
+    return;
+  }
+  $("message").textContent = "";
+  send({ type: "submit_tasks", tasks });
+};
+
+$("edit-tasks-btn").onclick = () => {
+  populateTaskInputs(latestState?.my_submitted_tasks || []);
+  send({ type: "edit_tasks" });
+};
+
+$("force-start-night").onclick = () => send({ type: "force_start_night" });
+
+/* === 3. Fase Notte (Menu a tendina Traditore & Leale) === */
+
+function notesStorageKey() {
+  return `notes_${session?.code || ""}_${session?.token || ""}`;
+}
+
+function renderNight(state) {
+  if (!state) return;
+  const isHost = state.players.some((p) => p.me && p.host);
+  const isTraitor = state.role === "traitor";
+  const isCover = nightView === "cover";
+
+  $("menu-wrap").hidden = false;
+  setBodyTheme({
+    atHome: false,
+    role: state.role,
+    cover: isCover,
+    hasHud: true,
+  });
+  updateHudClock();
+  buildMenuItems(state, isHost);
+
+  const container = $("night-body");
+  container.replaceChildren();
+
+  if (isCover) {
+    const title = document.createElement("h2");
+    title.textContent = "🥂 Capodanno Edition";
+    const p = document.createElement("p");
+    p.className = "small-note";
+    p.textContent = `Partita in corso nella stanza ${state.code}. Schermata coperta per non far sbirciare il tuo ruolo a tavola.`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Mostra di nuovo il mio ruolo";
+    btn.onclick = () => {
+      nightView = isTraitor ? "tasks" : "role";
+      renderNight(latestState);
+    };
+    container.append(title, p, btn);
+    return;
+  }
+
+  if (nightView === "tasks" && isTraitor) {
+    const pill = document.createElement("span");
+    pill.className = "role-pill traitor";
+    pill.textContent = "Sei un Traditore";
+
+    const title = document.createElement("h2");
+    title.textContent = "Le tue Task Segrete";
+
+    const tasks = state.my_tasks || [];
+    const doneCount = tasks.filter((t) => t.done).length;
+    const sub = document.createElement("p");
+    sub.className = "small-note";
+    sub.textContent = `Completale tutte entro le ${state.vote_time} (${doneCount}/${tasks.length} svolte):`;
+
+    const list = document.createElement("div");
+    list.className = "task-checklist";
+    for (const t of tasks) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "task-check-item" + (t.done ? " done" : "");
+      const box = document.createElement("span");
+      box.className = "check-box";
+      box.textContent = t.done ? "✓" : "";
+      const txt = document.createElement("span");
+      txt.className = "task-text";
+      txt.textContent = t.text;
+      item.append(box, txt);
+      item.onclick = () => send({ type: "toggle_task", task_id: t.id });
+      list.appendChild(item);
+    }
+
+    const hint = document.createElement("p");
+    hint.className = "small-note";
+    hint.textContent = "Usa il menu in alto a destra per vedere gli altri Traditori o coprire lo schermo.";
+    container.append(pill, title, sub, list, hint);
+    return;
+  }
+
+  if (nightView === "allies" && isTraitor) {
+    const pill = document.createElement("span");
+    pill.className = "role-pill traitor";
+    pill.textContent = "Congrega Segreta";
+
+    const title = document.createElement("h2");
+    title.textContent = "Gli altri Traditori";
+
+    const allies = state.fellow_traitors || [];
+    const sub = document.createElement("p");
+    sub.className = "small-note";
+    sub.textContent =
+      allies.length > 1
+        ? "Ecco tutti i Traditori di questa serata:"
+        : "Sei l'unico Traditore in questa partita!";
+
+    const ul = document.createElement("ul");
+    ul.className = "allies-list";
+    for (const a of allies) {
+      const li = document.createElement("li");
+      li.textContent = `🗡️ ${a.name}${a.me ? " (tu)" : ""}`;
+      ul.appendChild(li);
+    }
+
+    const backBtn = document.createElement("button");
+    backBtn.type = "button";
+    backBtn.className = "secondary";
+    backBtn.textContent = "Torna alle mie Task";
+    backBtn.onclick = () => {
+      nightView = "tasks";
+      renderNight(latestState);
+    };
+    container.append(pill, title, sub, ul, backBtn);
+    return;
+  }
+
+  if (nightView === "notes") {
+    const title = document.createElement("h2");
+    title.textContent = "Taccuino Sospetti";
+    const sub = document.createElement("p");
+    sub.className = "small-note";
+    sub.textContent = "Appunti privati salvati solo sul tuo telefono:";
+    const area = document.createElement("textarea");
+    area.className = "notes-area";
+    area.placeholder = "Segna qui comportamenti o richieste strane degli altri invitati…";
+    area.value = localStorage.getItem(notesStorageKey()) || "";
+    area.oninput = () => localStorage.setItem(notesStorageKey(), area.value);
+    container.append(title, sub, area);
+    return;
+  }
+
+  if (nightView === "guests") {
+    const title = document.createElement("h2");
+    title.textContent = `${state.players.length} Invitati in gioco`;
+    const ul = document.createElement("ul");
+    for (const p of state.players) {
+      const li = document.createElement("li");
+      const span = document.createElement("span");
+      const tags = [p.me && "tu", p.host && "host"].filter(Boolean);
+      span.textContent = p.name + (tags.length ? ` (${tags.join(", ")})` : "");
+      li.appendChild(span);
+      ul.appendChild(li);
+    }
+    container.append(title, ul);
+    return;
+  }
+
+  if (nightView === "host" && isHost) {
+    const title = document.createElement("h2");
+    title.textContent = "Controlli Host";
+    const sub = document.createElement("p");
+    sub.className = "small-note";
+    sub.textContent = "Puoi anticipare o posticipare l'apertura delle votazioni:";
+
+    const box = document.createElement("div");
+    box.className = "host-controls-box";
+
+    const row = document.createElement("div");
+    row.className = "host-row";
+    const minus = document.createElement("button");
+    minus.type = "button";
+    minus.className = "secondary";
+    minus.textContent = "−10 min";
+    minus.onclick = () => send({ type: "extend_time", minutes: -10 });
+
+    const plus = document.createElement("button");
+    plus.type = "button";
+    plus.className = "secondary";
+    plus.textContent = "+10 min";
+    plus.onclick = () => send({ type: "extend_time", minutes: 10 });
+    row.append(minus, plus);
+
+    const voteNow = document.createElement("button");
+    voteNow.type = "button";
+    voteNow.textContent = "Apri le Votazioni Ora";
+    voteNow.onclick = () => send({ type: "start_voting_now" });
+
+    box.append(row, voteNow);
+    container.append(title, sub, box);
+    return;
+  }
+
+  // Vista "role" (predefinita per i Leali, selezionabile anche dai Traditori)
+  const pill = document.createElement("span");
+  pill.className = "role-pill " + (isTraitor ? "traitor" : "loyal");
+  pill.textContent = isTraitor ? "Ruolo: Traditore" : "Ruolo: Leale";
+
+  const title = document.createElement("h2");
+  title.textContent = isTraitor ? "Agisci nell'ombra" : "Osserva gli invitati";
+
+  const desc = document.createElement("p");
+  desc.className = "small-note";
+  if (isTraitor) {
+    desc.textContent =
+      `Alle ${state.vote_time} si voterà! Vinci se completi tutte le tue ${state.tasks_per_traitor} task ` +
+      `e non finisci tra i ${state.traitors_count} invitati più votati.`;
+  } else {
+    desc.textContent =
+      `Ci sono ${state.traitors_count} Traditori alla festa: ognuno deve completare ${state.tasks_per_traitor} task ` +
+      `entro le ${state.vote_time}. Scopri chi si comporta in modo sospetto e smascherali al voto!`;
+  }
+
+  const actionBtn = document.createElement("button");
+  actionBtn.type = "button";
+  if (isTraitor) {
+    actionBtn.textContent = "Vai alle mie Task";
+    actionBtn.onclick = () => {
+      nightView = "tasks";
+      renderNight(latestState);
+    };
+  } else {
+    actionBtn.textContent = "Apri Taccuino Sospetti";
+    actionBtn.onclick = () => {
+      nightView = "notes";
+      renderNight(latestState);
+    };
+  }
+
+  const coverBtn = document.createElement("button");
+  coverBtn.type = "button";
+  coverBtn.className = "secondary";
+  coverBtn.textContent = "Copri schermo (Tavolo)";
+  coverBtn.onclick = () => {
+    nightView = "cover";
+    renderNight(latestState);
+  };
+
+  container.append(pill, title, desc, actionBtn, coverBtn);
+}
+
+/* === 4. Fase Votazioni (ogni invitato esprime N voti = numero Traditori) === */
+
+function renderVoting(state, isHost) {
+  const nRequired = state.traitors_count;
+  const alreadyVoted = Boolean(state.my_voted);
+
+  $("voting-ballot").hidden = alreadyVoted;
+  $("voting-done").hidden = !alreadyVoted;
+
+  if (!alreadyVoted) {
+    const parola = nRequired === 1 ? "1 sospettato" : `${nRequired} sospettati diversi`;
+    $("voting-instruction").textContent = `Ci sono ${nRequired} Traditori in partita: vota ${parola}.`;
+
+    const candidates = state.players.filter((p) => !p.me);
+    const validIds = new Set(candidates.map((c) => c.pid));
+    for (const id of Array.from(selectedVotes)) {
+      if (!validIds.has(id)) selectedVotes.delete(id);
+    }
+
+    $("voting-counter").textContent = `Selezionati: ${selectedVotes.size} / ${nRequired}`;
+
+    $("suspects-list").replaceChildren(
+      ...candidates.map((c) => {
+        const li = document.createElement("li");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        const isSel = selectedVotes.has(c.pid);
+        btn.className = "suspect-btn" + (isSel ? " selected" : "");
+        const nameSpan = document.createElement("span");
+        nameSpan.textContent = c.name;
+        const markSpan = document.createElement("span");
+        markSpan.textContent = isSel ? "🎯 Votato" : "Scegli";
+        btn.append(nameSpan, markSpan);
+        btn.onclick = () => {
+          if (selectedVotes.has(c.pid)) {
+            selectedVotes.delete(c.pid);
+          } else {
+            if (selectedVotes.size >= nRequired) {
+              if (nRequired === 1) {
+                selectedVotes.clear();
+              } else {
+                $("message").textContent = `Puoi selezionare al massimo ${nRequired} persone.`;
+                return;
+              }
+            }
+            $("message").textContent = "";
+            selectedVotes.add(c.pid);
+          }
+          renderVoting(latestState, isHost);
+        };
+        li.appendChild(btn);
+        return li;
+      })
+    );
+
+    const submitBtn = $("cast-votes-btn");
+    submitBtn.disabled = selectedVotes.size !== nRequired;
+    submitBtn.textContent =
+      nRequired === 1 ? "Sigilla il Voto" : `Sigilla i ${nRequired} Voti`;
+  } else {
+    const pidToName = Object.fromEntries(state.players.map((p) => [p.pid, p.name]));
+    const votedNames = (state.my_votes || []).map((pid) => pidToName[pid] || "?");
+    $("my-votes-summary").textContent = `Hai votato: ${votedNames.join(", ")}`;
+    $("voting-progress").textContent = `Hanno votato: ${state.voted_count || 0} / ${state.players.length}`;
+    const missing = state.players.filter((p) => !p.voted).map((p) => p.name);
+    $("voting-missing").textContent = missing.length
+      ? `Mancano: ${missing.join(", ")}`
+      : "Tutti hanno votato!";
+    $("finish-voting-btn").hidden = !isHost;
+  }
+}
+
+$("cast-votes-btn").onclick = () => {
+  send({ type: "cast_votes", targets: Array.from(selectedVotes) });
+};
+
+$("finish-voting-btn").onclick = () => send({ type: "finish_voting" });
+
+/* === 5. Fase Risultati Finali === */
+
+function renderResults(state, isHost) {
+  const res = state.results;
+  if (!res) return;
+
+  if (res.loyals_won) {
+    $("results-headline").textContent = "🏮 Vincono i Leali!";
+    $("results-sub").textContent =
+      "Nessun Traditore è riuscito a completare tutte le task evitando di finire tra i più votati!";
+  } else {
+    const winners = res.winning_traitors.join(", ");
+    $("results-headline").textContent =
+      res.winning_traitors.length === 1
+        ? `🗡️ Vince il Traditore ${winners}!`
+        : `🗡️ Vincono i Traditori: ${winners}!`;
+    $("results-sub").textContent =
+      "Hanno completato tutte le task entro l'01:00 senza finire tra i più votati!";
+  }
+
+  $("traitors-reveal").replaceChildren(
+    ...res.traitors.map((tr) => {
+      const card = document.createElement("div");
+      card.className = "traitor-card" + (tr.won ? " winner" : "");
+
+      const head = document.createElement("div");
+      head.className = "traitor-card-head";
+      const nameEl = document.createElement("span");
+      nameEl.textContent = `🗡️ ${tr.name} (${tr.votes} ${tr.votes === 1 ? "voto" : "voti"})`;
+
+      const tag = document.createElement("span");
+      tag.className = "outcome-tag " + (tr.won ? "win" : "lose");
+      if (tr.won) tag.textContent = "🏆 HA VINTO";
+      else if (tr.unmasked) tag.textContent = "SMASCHERATO";
+      else tag.textContent = `TASK ${tr.tasks_done}/${tr.tasks_total}`;
+      head.append(nameEl, tag);
+      card.appendChild(head);
+
+      for (const t of tr.tasks || []) {
+        const row = document.createElement("div");
+        row.className = "traitor-task-mini";
+        const icon = document.createElement("span");
+        icon.textContent = t.done ? "✓" : "✗";
+        const text = document.createElement("span");
+        text.textContent = t.text;
+        row.append(icon, text);
+        card.appendChild(row);
+      }
+      return card;
+    })
+  );
+
+  $("leaderboard-title").textContent =
+    `Classifica Voti (Smascherati i top ${res.traitors_count})`;
+
+  $("results-leaderboard").replaceChildren(
+    ...res.leaderboard.map((entry) => {
+      const li = document.createElement("li");
+      const left = document.createElement("span");
+      const roleIcon = entry.role === "traitor" ? "🗡️ " : "🏮 ";
+      left.textContent = `${roleIcon}${entry.name}`;
+
+      const right = document.createElement("span");
+      const vLabel = `${entry.votes} ${entry.votes === 1 ? "voto" : "voti"}`;
+      if (entry.unmasked) {
+        right.className = "unmasked-mark";
+        right.textContent = `${vLabel} · Più votato`;
+      } else {
+        right.textContent = vLabel;
+      }
+      li.append(left, right);
+      return li;
+    })
+  );
+
+  $("play-again-btn").hidden = !isHost;
+}
+
+$("play-again-btn").onclick = () => send({ type: "play_again" });
+
+/* === Eventi Home, Navigazione & Setup === */
+
+$("create").onclick = (e) =>
+  withButton(e.target, async () => {
+    saveSession(await api("/api/rooms", { method: "POST" }));
+    askName(true);
+  });
+
+$("go-join").onclick = () => show("code-form");
+
+$("code-form").onsubmit = (e) => {
+  e.preventDefault();
+  withButton(e.submitter, async () => {
+    const code = $("code").value.trim().toUpperCase();
+    if (!code) throw new Error("Inserisci il codice.");
+    saveSession(await api(`/api/rooms/${encodeURIComponent(code)}`));
+    askName(false);
+  });
+};
+
+$("name-form").onsubmit = (e) => {
+  e.preventDefault();
+  $("message").textContent = "";
+  const chosenName = $("name").value.trim();
+  connect(chosenName);
+};
+
+for (const button of document.querySelectorAll(".back")) {
+  button.onclick = () => goHome();
+}
+
+for (const button of document.querySelectorAll(".leave")) {
+  button.onclick = () => {
+    send({ type: "leave" });
+    goHome("", true);
+  };
+}
+
+$("open-setup").onclick = () => send({ type: "open_setup" });
+$("close-setup").onclick = () => send({ type: "close_setup" });
+$("start-from-lobby").onclick = () => send({ type: "start_tasks" });
+$("start-from-setup").onclick = () => send({ type: "start_tasks" });
+
+$("traitors").oninput = () => {
+  const value = checkTraitors();
+  if (value !== null) {
+    setup.traitors = value;
+    send({ type: "set_traitors", traitors: value });
+  }
+};
+$("traitors").onblur = () => {
+  if (checkTraitors() === null) {
+    $("traitors").value = setup.traitors;
+    checkTraitors();
+  }
+};
+
+$("traitors-dec").onclick = () => {
+  const next = Math.max(1, (checkTraitors() || setup.traitors) - 1);
+  $("traitors").value = next;
+  $("traitors").oninput();
+};
+$("traitors-inc").onclick = () => {
+  const max = Math.max(1, setup.players - 1);
+  const next = Math.min(max, (checkTraitors() || setup.traitors) + 1);
+  $("traitors").value = next;
+  $("traitors").oninput();
+};
+
+function checkTasksPerTraitor() {
+  const text = $("tasks-per-traitor").value.trim();
+  const value = /^\d+$/.test(text) ? Number(text) : 0;
+  return value >= 1 && value <= 10 ? value : null;
+}
+
+$("tasks-per-traitor").oninput = () => {
+  const val = checkTasksPerTraitor();
+  if (val !== null) {
+    setup.tasksPerTraitor = val;
+    send({ type: "set_tasks_per_traitor", tasks_per_traitor: val });
+  }
+};
+$("tasks-per-traitor").onblur = () => {
+  if (checkTasksPerTraitor() === null) {
+    $("tasks-per-traitor").value = setup.tasksPerTraitor;
+  }
+};
+$("tasks-dec").onclick = () => {
+  const next = Math.max(1, (checkTasksPerTraitor() || setup.tasksPerTraitor) - 1);
+  $("tasks-per-traitor").value = next;
+  $("tasks-per-traitor").oninput();
+};
+$("tasks-inc").onclick = () => {
+  const next = Math.min(10, (checkTasksPerTraitor() || setup.tasksPerTraitor) + 1);
+  $("tasks-per-traitor").value = next;
+  $("tasks-per-traitor").oninput();
+};
+
+$("vote-time").onchange = () => {
+  const val = $("vote-time").value;
+  if (/^([01]\d|2[0-3]):([0-5]\d)$/.test(val)) {
+    setup.voteTime = val;
+    send({ type: "set_vote_time", vote_time: val });
+  }
+};
+
+clockTimer = setInterval(updateHudClock, 1000);
+updateRejoinButton();
+
+if (session?.joined) connect(session.name);
+else if (session?.code) askName(Boolean(session.token));

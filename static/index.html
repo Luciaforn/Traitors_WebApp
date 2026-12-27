@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>The Traitors</title>
+  <title>The Traitors — Capodanno Edition</title>
   <link rel="icon" href="data:,">
-  <link rel="preload" as="image" href="/static/villaggio.jpg">
-  <link rel="preload" as="image" href="/static/pergamena.png">
-  <link rel="stylesheet" href="/static/style.css?v=2">
+  <link rel="preload" as="image" href="/static/img/villaggio.jpg">
+  <link rel="preload" as="image" href="/static/img/pergamena.png">
+  <link rel="stylesheet" href="/static/css/style.css?v=4">
 </head>
 <body class="at-home">
   <!-- Bagliori sopra le stelle dell'immagine: left/top sono percentuali dell'immagine -->
@@ -30,14 +30,32 @@
     <i style="left:89.43%;top:44.75%;width:5%;animation-duration:3.8s;animation-delay:1.9s"></i>
     <i style="left:13.12%;top:31.18%;width:5%;animation-duration:3.1s;animation-delay:2.4s"></i>
   </div></div>
-  <main>
-    <h1>The traitors</h1>
 
+  <!-- Barra superiore durante la partita (Countdown 01:00 + Menu a tendina) -->
+  <header id="hud" class="hud" hidden>
+    <div class="hud-inner">
+      <div id="hud-timer" class="hud-timer">Voto 01:00</div>
+      <div id="menu-wrap" class="menu-wrap">
+        <button type="button" id="menu-toggle" class="menu-btn" aria-expanded="false" aria-controls="menu-dropdown">
+          <span id="menu-label">Menu</span>
+          <span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div id="menu-dropdown" class="menu-dropdown" hidden></div>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <h1>The traitors — Capodanno Edition</h1>
+
+    <!-- 1. Home -->
     <section id="home">
+      <button id="rejoin-btn" class="rejoin-btn" hidden></button>
       <button id="create">Crea una stanza</button>
       <button id="go-join" class="secondary">Unisciti a una stanza</button>
     </section>
 
+    <!-- 2. Inserimento codice -->
     <form id="code-form" hidden>
       <label for="code">Codice della stanza</label>
       <input id="code" maxlength="4" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
@@ -45,6 +63,7 @@
       <button type="button" class="secondary back">Indietro</button>
     </form>
 
+    <!-- 3. Inserimento nome -->
     <form id="name-form" hidden>
       <p id="code-hint"></p>
       <p class="room-code"></p>
@@ -54,33 +73,150 @@
       <button type="button" class="secondary back">Indietro</button>
     </form>
 
+    <!-- 4. Lobby d'attesa -->
     <section id="lobby" hidden>
-      <p>Codice da condividere</p>
+      <p class="small-note">Codice da condividere</p>
       <p class="room-code"></p>
       <h2 id="count"></h2>
+      <p id="lobby-settings-summary" class="small-note"></p>
       <ul id="players"></ul>
-      <button id="open-setup" hidden>Setup della partita</button>
+      <button id="start-from-lobby" hidden>Inizia partita</button>
+      <button id="open-setup" class="secondary" hidden>Setup della partita</button>
       <button class="secondary leave">Esci dalla stanza</button>
     </section>
 
+    <!-- 5. Setup (solo Host) -->
     <section id="setup" hidden>
       <h2>Setup della partita</h2>
-      <label for="traitors">Numero traditori</label>
-      <div class="fraction">
-        <input id="traitors" type="text" inputmode="numeric" maxlength="3" autocomplete="off" aria-describedby="total traitors-error">
-        <span id="total"></span>
+
+      <div class="setup-field">
+        <label for="traitors">Numero traditori</label>
+        <div class="stepper">
+          <button type="button" id="traitors-dec" class="step-btn" aria-label="Meno traditori">−</button>
+          <div class="fraction">
+            <input id="traitors" type="text" inputmode="numeric" maxlength="2" autocomplete="off" aria-describedby="total traitors-error">
+            <span id="total"></span>
+          </div>
+          <button type="button" id="traitors-inc" class="step-btn" aria-label="Più traditori">+</button>
+        </div>
+        <p id="traitors-error" class="inline-error" role="alert"></p>
       </div>
-      <p id="traitors-error" role="alert"></p>
-      <button id="close-setup" class="secondary">Torna ai giocatori</button>
+
+      <div class="setup-field">
+        <label for="tasks-per-traitor">Task per ogni traditore</label>
+        <div class="stepper">
+          <button type="button" id="tasks-dec" class="step-btn" aria-label="Meno task">−</button>
+          <input id="tasks-per-traitor" class="compact-input" type="text" inputmode="numeric" maxlength="2" autocomplete="off">
+          <button type="button" id="tasks-inc" class="step-btn" aria-label="Più task">+</button>
+        </div>
+      </div>
+
+      <div class="setup-field">
+        <label for="vote-time">Orario delle votazioni</label>
+        <input id="vote-time" class="time-input" type="time" value="01:00" required>
+      </div>
+
+      <button id="start-from-setup">Avvia inserimento task</button>
+      <button id="close-setup" type="button" class="secondary">Torna ai giocatori</button>
     </section>
 
+    <!-- 6. Attesa mentre l'host è nel setup -->
     <section id="waiting" hidden>
-      <p>L'host sta preparando la partita…</p>
+      <p>L'host sta preparando le impostazioni della partita…</p>
       <button class="secondary leave">Esci dalla stanza</button>
+    </section>
+
+    <!-- 7. Fase Creazione Task (min 1, max 3, bottone AI opzionale su ciascuna) -->
+    <section id="tasks-phase" hidden>
+      <div id="tasks-editor" class="subview">
+        <h2>Proponi le Task</h2>
+        <p class="small-note">Inserisci da <strong>1 a 3 task</strong> segrete per i Traditori (scritte da te o generate con ✨ AI).</p>
+
+        <div class="task-slots">
+          <div class="task-slot">
+            <div class="slot-header">
+              <label for="task-input-0">Task 1 (obbligatoria)</label>
+              <button type="button" class="ai-btn" data-slot="0">✨ Genera AI</button>
+            </div>
+            <textarea id="task-input-0" rows="2" maxlength="140" placeholder="Es. Fai dire 'lenticchie' a 2 invitati…"></textarea>
+          </div>
+
+          <div class="task-slot">
+            <div class="slot-header">
+              <label for="task-input-1">Task 2 (opzionale)</label>
+              <button type="button" class="ai-btn" data-slot="1">✨ Genera AI</button>
+            </div>
+            <textarea id="task-input-1" rows="2" maxlength="140" placeholder="Lascia vuota se non vuoi aggiungerla"></textarea>
+          </div>
+
+          <div class="task-slot">
+            <div class="slot-header">
+              <label for="task-input-2">Task 3 (opzionale)</label>
+              <button type="button" class="ai-btn" data-slot="2">✨ Genera AI</button>
+            </div>
+            <textarea id="task-input-2" rows="2" maxlength="140" placeholder="Lascia vuota se non vuoi aggiungerla"></textarea>
+          </div>
+        </div>
+
+        <button type="button" id="submit-tasks-btn">Conferma Task</button>
+      </div>
+
+      <div id="tasks-waiting" class="subview" hidden>
+        <h2>Task registrate!</h2>
+        <ul id="my-submitted-list" class="submitted-preview"></ul>
+        <p id="tasks-progress" class="progress-badge"></p>
+        <p id="tasks-missing-names" class="small-note"></p>
+        <button type="button" id="edit-tasks-btn" class="secondary">Modifica le mie task</button>
+        <button type="button" id="force-start-night" hidden>Distribuisci ruoli ora</button>
+      </div>
+    </section>
+
+    <!-- 8. Fase Partita / Notte (fino all'01:00) -->
+    <section id="night" hidden>
+      <!-- Il contenuto cambia dinamicamente in base alla voce scelta nel menu a tendina -->
+      <div id="night-body" class="subview"></div>
+    </section>
+
+    <!-- 9. Fase Votazioni (ore 01:00) -->
+    <section id="voting" hidden>
+      <div id="voting-ballot" class="subview">
+        <h2>La Tavola Rotonda</h2>
+        <p id="voting-instruction" class="small-note"></p>
+        <p id="voting-counter" class="progress-badge"></p>
+        <ul id="suspects-list" class="ballot-list"></ul>
+        <button type="button" id="cast-votes-btn" disabled>Sigilla il Voto</button>
+      </div>
+
+      <div id="voting-done" class="subview" hidden>
+        <h2>Voto sigillato</h2>
+        <p id="my-votes-summary" class="small-note"></p>
+        <p id="voting-progress" class="progress-badge"></p>
+        <p id="voting-missing" class="small-note"></p>
+        <button type="button" id="finish-voting-btn" hidden>Chiudi votazioni e svela esito</button>
+      </div>
+    </section>
+
+    <!-- 10. Fase Risultati Finali -->
+    <section id="results" hidden>
+      <h2 id="results-headline"></h2>
+      <p id="results-sub" class="small-note"></p>
+
+      <div class="results-block">
+        <h3>I Traditori e le loro Task</h3>
+        <div id="traitors-reveal" class="traitors-cards"></div>
+      </div>
+
+      <div class="results-block">
+        <h3 id="leaderboard-title">Classifica Voti</h3>
+        <ul id="results-leaderboard" class="leaderboard-list"></ul>
+      </div>
+
+      <button type="button" id="play-again-btn" hidden>Nuova partita nella stanza</button>
+      <button type="button" class="secondary leave">Torna alla schermata iniziale</button>
     </section>
 
     <p id="message" role="alert"></p>
   </main>
-  <script src="/static/app.js?v=2"></script>
+  <script src="/static/js/app.js?v=3"></script>
 </body>
 </html>

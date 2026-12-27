@@ -1,0 +1,587 @@
+/* Font con licenza libera (SIL OFL): Fondamento per la pergamena, Jost per HUD e home */
+@font-face { font-family: Fondamento; src: url("/static/fonts/fondamento.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: Jost; src: url("/static/fonts/jost.woff2") format("woff2"); font-weight: 400 700; font-display: swap; }
+
+:root {
+  --gold: #fcdc88;
+  --cream: #fdf3d7;
+  --night: #0a121c;
+  --error: #ffb3a1;
+  --ink: #3a2210;
+  --wax: #7a1f16;
+  --moss: #1f5425;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { background: var(--night); }
+body {
+  --image-height: max(100vh, 221.67vw);
+  margin: 0;
+  font-family: Jost, system-ui, sans-serif;
+  font-size: 1.05rem;
+  color: var(--cream);
+}
+
+/* Sfondo fisso: cambia in base alla schermata e al ruolo (a meno che non sia attiva la modalità copertura) */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background: url("/static/img/villaggio.jpg") top center / cover no-repeat;
+  transition: background-image .25s ease-in-out;
+}
+body.at-home::before { background-image: url("/static/img/home.jpg"); }
+body.role-traitor:not(.cover-mode)::before { background-image: url("/static/img/villano.jpg"); }
+body.role-loyal:not(.cover-mode)::before { background-image: url("/static/img/leale.jpg"); }
+
+main {
+  position: relative;
+  max-width: 25rem;
+  margin: 0 auto;
+  padding: 4.5rem .5rem 2.5rem;
+}
+body:not(.has-hud):not(.at-home) main { padding-top: 8vh; }
+
+/* Titolo solo per screen reader: nella home è già disegnato nell'illustrazione */
+h1 { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); }
+h2 { margin: 0; font-size: 1.4rem; font-weight: 700; }
+h3 { margin: .3rem 0 .25rem; font-size: 1.15rem; font-weight: 700; border-bottom: 1px solid #3a221040; padding-bottom: .2rem; }
+p { margin: 0; }
+
+/* Barra superiore fissa (HUD): countdown 01:00 + menu a tendina */
+.hud {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 50;
+  padding: .5rem .65rem;
+  background: linear-gradient(180deg, rgba(10, 18, 28, .94) 0%, rgba(10, 18, 28, .8) 100%);
+  backdrop-filter: blur(6px);
+  border-bottom: 1px solid rgba(252, 220, 136, .28);
+}
+.hud-inner {
+  max-width: 25rem;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+}
+.hud-timer {
+  font-size: .92rem;
+  font-weight: 600;
+  color: var(--gold);
+  letter-spacing: .02em;
+  white-space: nowrap;
+}
+.menu-wrap { position: relative; }
+.menu-btn {
+  min-width: 0;
+  padding: .42rem .75rem;
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .92rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  color: var(--cream);
+  background: var(--wax);
+  border: 1px solid rgba(252, 220, 136, .45);
+  border-radius: .45rem;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .45);
+}
+.menu-dropdown {
+  position: absolute;
+  right: 0;
+  top: calc(100% + .4rem);
+  width: 15.5rem;
+  background: #101b29f7;
+  border: 1px solid rgba(252, 220, 136, .45);
+  border-radius: .6rem;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, .65);
+  padding: .35rem;
+  display: flex;
+  flex-direction: column;
+  gap: .2rem;
+}
+.menu-item {
+  min-width: 0;
+  width: 100%;
+  padding: .55rem .65rem;
+  text-align: left;
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .95rem;
+  color: var(--cream);
+  background: transparent;
+  border: 0;
+  border-radius: .4rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+}
+.menu-item:hover, .menu-item.active {
+  background: rgba(122, 31, 22, .65);
+}
+.menu-item .badge {
+  font-size: .8rem;
+  padding: .1rem .42rem;
+  border-radius: 999px;
+  background: rgba(252, 220, 136, .18);
+  color: var(--gold);
+  font-weight: 700;
+}
+.menu-divider {
+  height: 1px;
+  background: rgba(252, 220, 136, .18);
+  margin: .2rem .3rem;
+}
+
+/* Schermate sulla pergamena */
+section, form { display: flex; flex-direction: column; gap: .7rem; }
+section:not(#home), form {
+  align-items: center;
+  padding: .45rem 13% .75rem;
+  text-align: center;
+  font-family: Fondamento, Georgia, serif;
+  font-size: 1.2rem;
+  line-height: 1.28;
+  color: var(--ink);
+  text-shadow: 0 0 1px #3a221080;
+  border: solid transparent;
+  border-width: 4.3rem 0 3rem;
+  border-image: url("/static/img/pergamena.png") 63 0 43 0 fill stretch;
+}
+/* Modalità illustrazione a schermo libero per ammirare lo sfondo del ruolo */
+section.peek-bg {
+  opacity: .12;
+  pointer-events: auto;
+}
+
+.subview {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: .65rem;
+}
+
+button {
+  min-width: 10rem;
+  padding: .68rem .9rem;
+  font: inherit;
+  color: var(--cream);
+  background: var(--wax);
+  border: 1px solid var(--wax);
+  border-radius: .5rem;
+  cursor: pointer;
+}
+button.secondary {
+  background: transparent;
+  color: var(--ink);
+  border-color: #3a221080;
+}
+button:disabled { opacity: .48; cursor: not-allowed; }
+button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+#home button:focus-visible { outline-color: var(--cream); }
+
+input, textarea {
+  width: 100%;
+  padding: .2rem .3rem;
+  font: inherit;
+  color: var(--ink);
+  caret-color: var(--wax);
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid #3a221088;
+  border-radius: 0;
+}
+input {
+  margin-bottom: .4rem;
+  font-size: 1.55rem;
+  text-align: center;
+}
+textarea {
+  font-size: 1.02rem;
+  line-height: 1.25;
+  text-align: left;
+  resize: none;
+  background: rgba(255, 255, 255, .18);
+  border: 1px solid #3a221050;
+  border-bottom-width: 2px;
+  border-radius: .35rem;
+  padding: .4rem .5rem;
+}
+input:focus, textarea:focus {
+  outline: 0;
+  border-color: var(--wax);
+  background: rgba(255, 255, 255, .32);
+}
+
+#code { text-transform: uppercase; letter-spacing: .3em; text-indent: .3em; font-size: 2rem; }
+.room-code {
+  font-size: 2.5rem;
+  line-height: 1.08;
+  letter-spacing: .2em;
+  text-indent: .2em;
+  font-weight: 700;
+}
+.small-note { font-size: .98rem; opacity: .9; }
+.inline-error { color: var(--wax); font-size: .95rem; font-weight: 700; }
+.progress-badge {
+  display: inline-block;
+  padding: .25rem .7rem;
+  border-radius: 999px;
+  background: rgba(122, 31, 22, .14);
+  border: 1px solid rgba(122, 31, 22, .4);
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+/* Liste giocatori in Lobby */
+ul { align-self: stretch; list-style: none; margin: 0 0 .35rem; padding: 0; }
+li {
+  padding: .42rem .15rem;
+  border-bottom: 1px solid #3a221035;
+  overflow-wrap: anywhere;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .4rem;
+}
+.player-row-name { text-align: left; }
+.offline-tag { font-size: .82rem; opacity: .68; font-style: italic; }
+.kick-btn {
+  min-width: 0;
+  padding: .1rem .45rem;
+  font-size: .85rem;
+  background: transparent;
+  color: var(--wax);
+  border: 1px solid #7a1f1670;
+  border-radius: .35rem;
+}
+
+/* Controlli Setup */
+.setup-field {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: .3rem;
+  padding-bottom: .45rem;
+  border-bottom: 1px solid #3a221028;
+}
+.stepper {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .6rem;
+}
+.step-btn {
+  min-width: 2.3rem;
+  width: 2.3rem;
+  height: 2.3rem;
+  padding: 0;
+  font-size: 1.35rem;
+  line-height: 1;
+  border-radius: 999px;
+}
+.fraction { display: flex; align-items: center; gap: .35rem; font-size: 1.45rem; }
+.fraction input, .compact-input { width: 3.6rem; margin: 0; font-size: 1.5rem; }
+.time-input {
+  width: 8.5rem;
+  margin: 0;
+  font-size: 1.4rem;
+  cursor: pointer;
+}
+
+/* Slot inserimento Task + AI */
+.task-slots {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: .6rem;
+}
+.task-slot {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: .22rem;
+}
+.slot-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .4rem;
+  font-size: .95rem;
+}
+.ai-btn {
+  min-width: 0;
+  padding: .18rem .55rem;
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .78rem;
+  font-weight: 600;
+  background: rgba(58, 34, 16, .14);
+  color: var(--ink);
+  border: 1px solid #3a221066;
+  border-radius: .4rem;
+}
+.ai-btn:hover:not(:disabled) {
+  background: var(--wax);
+  color: var(--cream);
+  border-color: var(--wax);
+}
+.submitted-preview li {
+  justify-content: flex-start;
+  text-align: left;
+  font-size: 1rem;
+}
+
+/* Checklist Task del Traditore & Viste Notte */
+.role-pill {
+  display: inline-block;
+  padding: .18rem .65rem;
+  border-radius: 999px;
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+}
+.role-pill.traitor { background: var(--wax); color: var(--cream); }
+.role-pill.loyal { background: #3a221022; color: var(--ink); border: 1px solid #3a221060; }
+
+.task-checklist {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: .45rem;
+  margin: .2rem 0;
+}
+.task-check-item {
+  width: 100%;
+  min-width: 0;
+  padding: .55rem .6rem;
+  background: rgba(255, 255, 255, .22);
+  border: 1px solid #3a221045;
+  border-radius: .45rem;
+  color: var(--ink);
+  display: flex;
+  align-items: flex-start;
+  gap: .55rem;
+  text-align: left;
+  font-size: 1.04rem;
+  line-height: 1.25;
+}
+.task-check-item.done {
+  background: rgba(31, 84, 37, .14);
+  border-color: rgba(31, 84, 37, .5);
+}
+.task-check-item.done .task-text {
+  text-decoration: line-through;
+  opacity: .72;
+}
+.check-box {
+  flex-shrink: 0;
+  width: 1.35rem;
+  height: 1.35rem;
+  margin-top: .08rem;
+  border-radius: .3rem;
+  border: 2px solid var(--wax);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: .95rem;
+  font-weight: 700;
+  color: var(--cream);
+}
+.task-check-item.done .check-box {
+  background: var(--moss);
+  border-color: var(--moss);
+}
+
+.allies-list li {
+  justify-content: center;
+  font-weight: 700;
+  font-size: 1.15rem;
+}
+.notes-area {
+  width: 100%;
+  min-height: 5.2rem;
+}
+
+/* Scheda di Votazione (01:00) */
+.ballot-list {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: .38rem;
+}
+.ballot-list li {
+  padding: 0;
+  border: 0;
+}
+.suspect-btn {
+  width: 100%;
+  min-width: 0;
+  padding: .55rem .7rem;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: rgba(255, 255, 255, .2);
+  color: var(--ink);
+  border: 1px solid #3a221055;
+  border-radius: .45rem;
+  font-size: 1.08rem;
+}
+.suspect-btn.selected {
+  background: var(--wax);
+  color: var(--cream);
+  border-color: var(--wax);
+  font-weight: 700;
+}
+
+/* Risultati Finali */
+.results-block {
+  width: 100%;
+  text-align: left;
+}
+.traitors-cards {
+  display: flex;
+  flex-direction: column;
+  gap: .55rem;
+}
+.traitor-card {
+  padding: .55rem .65rem;
+  border-radius: .45rem;
+  background: rgba(255, 255, 255, .24);
+  border: 1px solid #3a221045;
+  font-size: .98rem;
+}
+.traitor-card.winner {
+  background: rgba(31, 84, 37, .16);
+  border: 2px solid var(--moss);
+}
+.traitor-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .4rem;
+  font-weight: 700;
+  margin-bottom: .3rem;
+}
+.outcome-tag {
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .75rem;
+  padding: .12rem .45rem;
+  border-radius: 999px;
+  font-weight: 700;
+}
+.outcome-tag.win { background: var(--moss); color: var(--cream); }
+.outcome-tag.lose { background: var(--wax); color: var(--cream); }
+
+.traitor-task-mini {
+  font-size: .9rem;
+  padding: .15rem 0;
+  display: flex;
+  gap: .35rem;
+  align-items: flex-start;
+}
+.leaderboard-list li {
+  font-size: 1rem;
+  padding: .35rem .15rem;
+}
+.unmasked-mark {
+  color: var(--wax);
+  font-weight: 700;
+  font-size: .88rem;
+}
+
+.host-controls-box {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: .45rem;
+  padding-top: .3rem;
+}
+.host-row {
+  display: flex;
+  gap: .4rem;
+  width: 100%;
+}
+.host-row button {
+  flex: 1;
+  min-width: 0;
+  padding: .5rem .4rem;
+  font-size: .98rem;
+}
+
+#message { margin-top: .85rem; text-align: center; color: var(--error); font-size: .98rem; }
+#message:not(:empty) { padding: .6rem; border-radius: .5rem; background: #0a121ce8; border: 1px solid #ffb3a155; }
+
+/* Schermata iniziale */
+body.at-home main {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding-top: 6rem;
+  padding-bottom: 2rem;
+}
+#home { width: max-content; max-width: 92vw; }
+#home button {
+  min-width: 0;
+  font-weight: 600;
+  color: #1f1a0c;
+  background: var(--gold);
+  border-color: var(--gold);
+}
+#home button.rejoin-btn {
+  background: var(--wax);
+  border-color: var(--gold);
+  color: var(--cream);
+}
+
+/* Stelline che luccicano */
+.sky { position: fixed; inset: 0; overflow: hidden; pointer-events: none; }
+.sky > div {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  height: var(--image-height);
+  aspect-ratio: 1200 / 2660;
+  transform: translateX(-50%);
+}
+.sky i {
+  position: absolute;
+  aspect-ratio: 1;
+  opacity: 0;
+  background:
+    radial-gradient(closest-side, #fff, transparent) center / 100% 9% no-repeat,
+    radial-gradient(closest-side, #fff, transparent) center / 9% 100% no-repeat,
+    radial-gradient(closest-side, #fff6d8, #fcdc8880 40%, transparent) center / 50% 50% no-repeat;
+  animation: twinkle 4s ease-in-out infinite;
+}
+@keyframes twinkle {
+  0%, 55%, 100% { opacity: 0; transform: translate(-50%, -50%) scale(.3); }
+  75% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+body:not(.at-home) .sky .title-only { display: none; }
+@media (prefers-reduced-motion: reduce) { .sky i { animation: none; } }
+.at-home #message:empty { margin: 0; }
+
+@media (min-aspect-ratio: 3/4) {
+  body { --image-height: 100vh; }
+  body::before { background-size: contain; }
+}
+@supports (height: 100dvh) {
+  body { --image-height: max(100dvh, 221.67vw); }
+  @media (min-aspect-ratio: 3/4) {
+    body { --image-height: 100dvh; }
+  }
+}

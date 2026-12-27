@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+rooms_state.json
+note.txt
