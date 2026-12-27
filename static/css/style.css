@@ -385,11 +385,29 @@ li {
 }
 .task-check-item {
   width: 100%;
-  min-width: 0;
-  padding: .55rem .6rem;
+  padding: .5rem .58rem;
   background: rgba(255, 255, 255, .22);
   border: 1px solid #3a221045;
   border-radius: .45rem;
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+}
+.task-row-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .4rem;
+}
+.task-check-header {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
   color: var(--ink);
   display: flex;
   align-items: flex-start;
@@ -398,13 +416,106 @@ li {
   font-size: 1.04rem;
   line-height: 1.25;
 }
+.task-check-header:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+  border-radius: .25rem;
+}
 .task-check-item.done {
   background: rgba(31, 84, 37, .14);
   border-color: rgba(31, 84, 37, .5);
 }
 .task-check-item.done .task-text {
   text-decoration: line-through;
-  opacity: .72;
+  opacity: .78;
+}
+
+/* Pulsante freccia e tendina a scomparsa (usata sia nelle task traditore sia nel recap finale) */
+.drawer-btn {
+  flex-shrink: 0;
+  min-width: 0;
+  width: 2rem;
+  height: 1.85rem;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(58, 34, 16, .12);
+  color: var(--ink);
+  border: 1px solid rgba(58, 34, 16, .35);
+  border-radius: .38rem;
+  position: relative;
+}
+.drawer-btn:hover {
+  background: rgba(58, 34, 16, .22);
+}
+.drawer-btn.has-report::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--moss);
+}
+.drawer-arrow {
+  display: inline-block;
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .95rem;
+  line-height: 1;
+  transition: transform .2s ease;
+}
+.drawer-btn[aria-expanded="true"] .drawer-arrow,
+.recap-task-toggle[aria-expanded="true"] .drawer-arrow {
+  transform: rotate(180deg);
+}
+.drawer-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition: grid-template-rows .22s ease, opacity .18s ease;
+}
+.drawer-wrap.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+}
+.drawer-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.task-report-box {
+  width: 100%;
+  margin-top: .45rem;
+  padding-top: .42rem;
+  border-top: 1px dashed rgba(31, 84, 37, .42);
+  display: flex;
+  flex-direction: column;
+  gap: .28rem;
+}
+.task-report-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .4rem;
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .8rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+.task-report-status {
+  font-size: .75rem;
+  font-weight: 600;
+  color: var(--moss);
+  opacity: .9;
+}
+.task-report-input {
+  font-size: .96rem;
+  background: rgba(255, 255, 255, .42);
+  border-color: rgba(31, 84, 37, .45);
 }
 .check-box {
   flex-shrink: 0;
@@ -506,12 +617,66 @@ li {
 .outcome-tag.win { background: var(--moss); color: var(--cream); }
 .outcome-tag.lose { background: var(--wax); color: var(--cream); }
 
-.traitor-task-mini {
-  font-size: .9rem;
-  padding: .15rem 0;
+.traitor-task-done-block {
+  border-top: 1px solid #3a221024;
   display: flex;
-  gap: .35rem;
+  flex-direction: column;
+}
+.recap-task-toggle {
+  width: 100%;
+  min-width: 0;
+  padding: .36rem 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .45rem;
+  text-align: left;
+}
+.recap-task-toggle:hover .recap-arrow-box {
+  background: rgba(58, 34, 16, .22);
+}
+.recap-arrow-box {
+  flex-shrink: 0;
+  width: 1.75rem;
+  height: 1.6rem;
+  border-radius: .35rem;
+  border: 1px solid rgba(58, 34, 16, .32);
+  background: rgba(58, 34, 16, .1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.traitor-task-mini {
+  font-size: .95rem;
+  display: flex;
+  gap: .38rem;
   align-items: flex-start;
+  font-weight: 700;
+}
+.traitor-task-mini .done-icon {
+  color: var(--moss);
+  flex-shrink: 0;
+}
+.traitor-task-report {
+  padding: .1rem 0 .35rem 1.15rem;
+  font-size: .92rem;
+  line-height: 1.25;
+  font-style: italic;
+  color: #3a2210e0;
+  overflow-wrap: anywhere;
+}
+.traitor-task-report.empty {
+  opacity: .62;
+}
+.traitor-no-tasks {
+  font-size: .92rem;
+  font-style: italic;
+  opacity: .72;
+  padding-top: .15rem;
 }
 .leaderboard-list li {
   font-size: 1rem;

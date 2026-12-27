@@ -26,6 +26,33 @@ let lastPhase = null;
 let selectedVotes = new Set();
 let pendingKickPid = null;
 let pendingKickTimer = null;
+const openReportDrawers = new Set(); // task_id con tendina report aperta (Traditore)
+const openRecapDrawers = new Set(); // "pid_taskId" con tendina report aperta (Risultati)
+const reportDrafts = new Map(); // task_id -> testo corrente
+const reportTimers = new Map(); // task_id -> timeout id
+
+function flushPendingReports() {
+  for (const [taskId, timerId] of reportTimers.entries()) {
+    clearTimeout(timerId);
+    reportTimers.delete(taskId);
+    if (reportDrafts.has(taskId)) {
+      send({ type: "set_task_report", task_id: taskId, report: reportDrafts.get(taskId) });
+    }
+  }
+}
+
+function scheduleReportSave(taskId, text, statusEl) {
+  reportDrafts.set(taskId, text);
+  if (statusEl) statusEl.textContent = "Salvataggio…";
+  if (reportTimers.has(taskId)) {
+    clearTimeout(reportTimers.get(taskId));
+  }
+  const tid = setTimeout(() => {
+    reportTimers.delete(taskId);
+    send({ type: "set_task_report", task_id: taskId, report: text });
+  }, 450);
+  reportTimers.set(taskId, tid);
+}
 
 function createKickButton(player, rerender) {
   const armed = pendingKickPid === player.pid;
@@ -131,6 +158,11 @@ function goHome(message = "", wipeBackup = false) {
   lastPhase = null;
   pendingKickPid = null;
   clearTimeout(pendingKickTimer);
+  for (const timerId of reportTimers.values()) clearTimeout(timerId);
+  reportTimers.clear();
+  reportDrafts.clear();
+  openReportDrawers.clear();
+  openRecapDrawers.clear();
   clearTimeout(retryTimer);
   const old = ws;
   ws = null;
@@ -208,6 +240,22 @@ function connect(name) {
       $("message").textContent = "";
     } else if (msg.type === "state") {
       render(msg);
+    } else if (msg.type === "report_saved") {
+      if (latestState?.my_tasks) {
+        const found = latestState.my_tasks.find((t) => t.id === msg.task_id);
+        if (found) found.report = msg.report;
+      }
+      if (!reportTimers.has(msg.task_id)) {
+        reportDrafts.set(msg.task_id, msg.report);
+        const statusEl = document.querySelector(`[data-report-status="${msg.task_id}"]`);
+        if (statusEl) {
+          statusEl.textContent = msg.report ? "✓ Salvato" : "Da compilare";
+        }
+        const arrowBtn = document.querySelector(`[data-report-toggle="${msg.task_id}"]`);
+        if (arrowBtn) {
+          arrowBtn.classList.toggle("has-report", Boolean(msg.report));
+        }
+      }
     } else if (msg.type === "action_error") {
       $("message").textContent = msg.message;
     } else if (msg.type === "error") {
@@ -370,6 +418,7 @@ function buildMenuItems(state, isHost) {
       btn.appendChild(b);
     }
     btn.onclick = () => {
+      flushPendingReports();
       if (item.id === "cover" && nightView === "cover") {
         nightView = isTraitor ? "tasks" : "role";
       } else {
@@ -393,6 +442,11 @@ function render(state) {
   const isHost = Boolean(state.is_host);
 
   if (state.phase !== lastPhase) {
+    flushPendingReports();
+    if (state.phase === "lobby" || state.phase === "tasks") {
+      openReportDrawers.clear();
+      openRecapDrawers.clear();
+    }
     if (state.phase === "night") {
       nightView = isHost ? "host" : state.role === "traitor" ? "tasks" : "role";
     }
@@ -672,6 +726,12 @@ function renderNight(state) {
   buildMenuItems(state, isHost);
 
   const container = $("night-body");
+
+  if (nightView === "tasks" && isTraitor) {
+    renderTraitorTasksView(container, state);
+    return;
+  }
+
   container.replaceChildren();
 
   if (isCover) {
@@ -688,44 +748,6 @@ function renderNight(state) {
       renderNight(latestState);
     };
     container.append(title, p, btn);
-    return;
-  }
-
-  if (nightView === "tasks" && isTraitor) {
-    const pill = document.createElement("span");
-    pill.className = "role-pill traitor";
-    pill.textContent = "Sei un Traditore";
-
-    const title = document.createElement("h2");
-    title.textContent = "Le tue Task Segrete";
-
-    const tasks = state.my_tasks || [];
-    const doneCount = tasks.filter((t) => t.done).length;
-    const sub = document.createElement("p");
-    sub.className = "small-note";
-    sub.textContent = `Completale tutte entro le ${state.vote_time} (${doneCount}/${tasks.length} svolte):`;
-
-    const list = document.createElement("div");
-    list.className = "task-checklist";
-    for (const t of tasks) {
-      const item = document.createElement("button");
-      item.type = "button";
-      item.className = "task-check-item" + (t.done ? " done" : "");
-      const box = document.createElement("span");
-      box.className = "check-box";
-      box.textContent = t.done ? "✓" : "";
-      const txt = document.createElement("span");
-      txt.className = "task-text";
-      txt.textContent = t.text;
-      item.append(box, txt);
-      item.onclick = () => send({ type: "toggle_task", task_id: t.id });
-      list.appendChild(item);
-    }
-
-    const hint = document.createElement("p");
-    hint.className = "small-note";
-    hint.textContent = "Usa il menu in alto a destra per vedere gli altri Traditori o coprire lo schermo.";
-    container.append(pill, title, sub, list, hint);
     return;
   }
 
@@ -921,6 +943,183 @@ function renderNight(state) {
   container.append(pill, title, desc, actionBtn, coverBtn);
 }
 
+function renderTraitorTasksView(container, state) {
+  const tasks = state.my_tasks || [];
+  const doneCount = tasks.filter((t) => t.done).length;
+  const subText = `Completale tutte entro le ${state.vote_time} (${doneCount}/${tasks.length} svolte):`;
+
+  let root = container.querySelector("[data-traitor-tasks-root]");
+  if (!root) {
+    container.replaceChildren();
+    root = document.createElement("div");
+    root.className = "subview";
+    root.dataset.traitorTasksRoot = "1";
+
+    const pill = document.createElement("span");
+    pill.className = "role-pill traitor";
+    pill.textContent = "Sei un Traditore";
+
+    const title = document.createElement("h2");
+    title.textContent = "Le tue Task Segrete";
+
+    const sub = document.createElement("p");
+    sub.className = "small-note";
+    sub.dataset.tasksSubtitle = "1";
+
+    const list = document.createElement("div");
+    list.className = "task-checklist";
+    list.dataset.tasksList = "1";
+
+    const hint = document.createElement("p");
+    hint.className = "small-note";
+    hint.textContent = "Spunta le task svolte e tocca la freccia ▾ a destra per aprire o chiudere il report.";
+
+    root.append(pill, title, sub, list, hint);
+    container.appendChild(root);
+  }
+
+  root.querySelector("[data-tasks-subtitle]").textContent = subText;
+  const list = root.querySelector("[data-tasks-list]");
+
+  // Rimuove eventuali card non più presenti (es. nuova partita)
+  const validIds = new Set(tasks.map((t) => t.id));
+  for (const child of Array.from(list.children)) {
+    if (!validIds.has(child.dataset.taskId)) child.remove();
+  }
+
+  for (const t of tasks) {
+    if (!t.done) {
+      openReportDrawers.delete(t.id);
+    }
+
+    let item = list.querySelector(`[data-task-id="${t.id}"]`);
+    if (!item) {
+      item = document.createElement("div");
+      item.className = "task-check-item";
+      item.dataset.taskId = t.id;
+
+      const topRow = document.createElement("div");
+      topRow.className = "task-row-top";
+
+      const headerBtn = document.createElement("button");
+      headerBtn.type = "button";
+      headerBtn.className = "task-check-header";
+      const box = document.createElement("span");
+      box.className = "check-box";
+      const txt = document.createElement("span");
+      txt.className = "task-text";
+      headerBtn.append(box, txt);
+
+      const arrowBtn = document.createElement("button");
+      arrowBtn.type = "button";
+      arrowBtn.className = "drawer-btn";
+      arrowBtn.dataset.reportToggle = t.id;
+      arrowBtn.title = "Apri/chiudi report della task";
+      arrowBtn.setAttribute("aria-label", "Apri o chiudi report della task");
+      const arrowIcon = document.createElement("span");
+      arrowIcon.className = "drawer-arrow";
+      arrowIcon.textContent = "▾";
+      arrowBtn.appendChild(arrowIcon);
+
+      topRow.append(headerBtn, arrowBtn);
+
+      const drawerWrap = document.createElement("div");
+      drawerWrap.className = "drawer-wrap";
+      const drawerInner = document.createElement("div");
+      drawerInner.className = "drawer-inner";
+
+      const reportBox = document.createElement("div");
+      reportBox.className = "task-report-box";
+
+      const reportHead = document.createElement("div");
+      reportHead.className = "task-report-head";
+      const reportLabel = document.createElement("label");
+      reportLabel.htmlFor = `report-${t.id}`;
+      reportLabel.textContent = "📝 Report della task";
+      const reportStatus = document.createElement("span");
+      reportStatus.className = "task-report-status";
+      reportStatus.dataset.reportStatus = t.id;
+      reportHead.append(reportLabel, reportStatus);
+
+      const area = document.createElement("textarea");
+      area.id = `report-${t.id}`;
+      area.className = "task-report-input";
+      area.rows = 2;
+      area.maxLength = 280;
+      area.placeholder = "Racconta cosa hai fatto per completarla…";
+
+      area.oninput = () => {
+        arrowBtn.classList.toggle("has-report", Boolean(area.value.trim()));
+        scheduleReportSave(t.id, area.value, reportStatus);
+      };
+      area.onblur = () => {
+        if (reportTimers.has(t.id)) {
+          clearTimeout(reportTimers.get(t.id));
+          reportTimers.delete(t.id);
+          send({ type: "set_task_report", task_id: t.id, report: area.value });
+        }
+      };
+
+      arrowBtn.onclick = (e) => {
+        e.stopPropagation();
+        const willOpen = !openReportDrawers.has(t.id);
+        if (willOpen) {
+          openReportDrawers.add(t.id);
+        } else {
+          flushPendingReports();
+          openReportDrawers.delete(t.id);
+        }
+        drawerWrap.classList.toggle("open", willOpen);
+        arrowBtn.setAttribute("aria-expanded", String(willOpen));
+        area.tabIndex = willOpen ? 0 : -1;
+        if (willOpen) {
+          setTimeout(() => area.focus(), 50);
+        }
+      };
+
+      reportBox.append(reportHead, area);
+      drawerInner.appendChild(reportBox);
+      drawerWrap.appendChild(drawerInner);
+      item.append(topRow, drawerWrap);
+      list.appendChild(item);
+    }
+
+    const headerBtn = item.querySelector(".task-check-header");
+    const box = item.querySelector(".check-box");
+    const txt = item.querySelector(".task-text");
+    const arrowBtn = item.querySelector(".drawer-btn");
+    const drawerWrap = item.querySelector(".drawer-wrap");
+    const reportStatus = item.querySelector(".task-report-status");
+    const area = item.querySelector(".task-report-input");
+
+    const isOpen = Boolean(t.done) && openReportDrawers.has(t.id);
+
+    item.classList.toggle("done", Boolean(t.done));
+    box.textContent = t.done ? "✓" : "";
+    txt.textContent = t.text;
+    headerBtn.onclick = () => {
+      flushPendingReports();
+      if (t.done) {
+        openReportDrawers.delete(t.id);
+      }
+      send({ type: "toggle_task", task_id: t.id });
+    };
+
+    arrowBtn.hidden = !t.done;
+    arrowBtn.setAttribute("aria-expanded", String(isOpen));
+    drawerWrap.classList.toggle("open", isOpen);
+    area.tabIndex = isOpen ? 0 : -1;
+
+    const serverReport = t.report || "";
+    if (document.activeElement !== area && !reportTimers.has(t.id)) {
+      area.value = serverReport;
+      reportDrafts.set(t.id, serverReport);
+      reportStatus.textContent = serverReport ? "✓ Salvato" : "Da compilare";
+    }
+    arrowBtn.classList.toggle("has-report", Boolean((area.value || serverReport).trim()));
+  }
+}
+
 /* === 4. Fase Votazioni (ogni invitato esprime N voti = numero Traditori) === */
 
 function renderVoting(state, isHost) {
@@ -1075,15 +1274,67 @@ function renderResults(state, isHost) {
       head.append(nameEl, tag);
       card.appendChild(head);
 
-      for (const t of tr.tasks || []) {
-        const row = document.createElement("div");
-        row.className = "traitor-task-mini";
-        const icon = document.createElement("span");
-        icon.textContent = t.done ? "✓" : "✗";
-        const text = document.createElement("span");
-        text.textContent = t.text;
-        row.append(icon, text);
-        card.appendChild(row);
+      const doneTasks = (tr.tasks || []).filter((t) => t.done);
+      if (doneTasks.length === 0) {
+        const none = document.createElement("p");
+        none.className = "traitor-no-tasks";
+        none.textContent = "Nessuna task completata.";
+        card.appendChild(none);
+      } else {
+        for (const t of doneTasks) {
+          const drawerKey = `${tr.pid}_${t.id}`;
+          const isOpen = openRecapDrawers.has(drawerKey);
+
+          const block = document.createElement("div");
+          block.className = "traitor-task-done-block";
+
+          const toggleBtn = document.createElement("button");
+          toggleBtn.type = "button";
+          toggleBtn.className = "recap-task-toggle";
+          toggleBtn.setAttribute("aria-expanded", String(isOpen));
+          toggleBtn.title = "Apri/chiudi report della task";
+
+          const row = document.createElement("span");
+          row.className = "traitor-task-mini";
+          const icon = document.createElement("span");
+          icon.className = "done-icon";
+          icon.textContent = "✓";
+          const text = document.createElement("span");
+          text.textContent = t.text;
+          row.append(icon, text);
+
+          const arrowBox = document.createElement("span");
+          arrowBox.className = "recap-arrow-box";
+          const arrowIcon = document.createElement("span");
+          arrowIcon.className = "drawer-arrow";
+          arrowIcon.textContent = "▾";
+          arrowBox.appendChild(arrowIcon);
+
+          toggleBtn.append(row, arrowBox);
+
+          const drawerWrap = document.createElement("div");
+          drawerWrap.className = "drawer-wrap" + (isOpen ? " open" : "");
+          const drawerInner = document.createElement("div");
+          drawerInner.className = "drawer-inner";
+
+          const rep = document.createElement("p");
+          const repText = (t.report || "").trim();
+          rep.className = "traitor-task-report" + (repText ? "" : " empty");
+          rep.textContent = repText ? `📝 «${repText}»` : "📝 Nessun report inserito.";
+          drawerInner.appendChild(rep);
+          drawerWrap.appendChild(drawerInner);
+
+          toggleBtn.onclick = () => {
+            const willOpen = !openRecapDrawers.has(drawerKey);
+            if (willOpen) openRecapDrawers.add(drawerKey);
+            else openRecapDrawers.delete(drawerKey);
+            drawerWrap.classList.toggle("open", willOpen);
+            toggleBtn.setAttribute("aria-expanded", String(willOpen));
+          };
+
+          block.append(toggleBtn, drawerWrap);
+          card.appendChild(block);
+        }
       }
       return card;
     })

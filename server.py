@@ -23,6 +23,7 @@ CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ"
 CODE_LENGTH = 4
 MAX_NAME = 20
 MAX_TASK_CHARS = 140
+MAX_REPORT_CHARS = 280
 MAX_TASKS_PER_PLAYER = 3
 MAX_TASKS_PER_TRAITOR = 10
 # Una festa di Capodanno dura tutta la sera: teniamo vive le stanze per 16 ore
@@ -65,7 +66,15 @@ class Player:
             submitted_tasks=list(d.get("submitted_tasks", [])),
             tasks_ready=bool(d.get("tasks_ready", False)),
             role=d.get("role", "loyal"),
-            assigned_tasks=[dict(t) for t in d.get("assigned_tasks", [])],
+            assigned_tasks=[
+                {
+                    "id": str(t.get("id", "")),
+                    "text": str(t.get("text", "")),
+                    "done": bool(t.get("done", False)),
+                    "report": str(t.get("report", "")),
+                }
+                for t in d.get("assigned_tasks", [])
+            ],
             votes=list(d.get("votes", [])),
             voted=bool(d.get("voted", False)),
         )
@@ -235,7 +244,15 @@ def compute_results(room: Room) -> dict:
             done_t = sum(1 for t in p.assigned_tasks if t.get("done"))
             all_done = total_t > 0 and done_t == total_t
             won = (not unmasked) and all_done
-            entry["tasks"] = p.assigned_tasks
+            entry["tasks"] = [
+                {
+                    "id": t.get("id"),
+                    "text": t.get("text", ""),
+                    "done": bool(t.get("done")),
+                    "report": t.get("report", "") if t.get("done") else "",
+                }
+                for t in p.assigned_tasks
+            ]
             entry["tasks_done"] = done_t
             entry["tasks_total"] = total_t
             entry["all_tasks_done"] = all_done
@@ -434,7 +451,7 @@ def start_night_phase(room: Room) -> tuple[bool, str]:
             picked_lower.add(extra.casefold())
 
         tr.assigned_tasks = [
-            {"id": f"t{i + 1}", "text": txt, "done": False}
+            {"id": f"t{i + 1}", "text": txt, "done": False, "report": ""}
             for i, txt in enumerate(picked_texts)
         ]
 
@@ -810,6 +827,27 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
                     await broadcast(room)
 
             elif player is not None and room is not None:
+                if (
+                    data.get("type") == "set_task_report"
+                    and room.phase == "night"
+                    and player.role == "traitor"
+                ):
+                    task_id = str(data.get("task_id") or "")
+                    raw_report = str(data.get("report") or "")
+                    cleaned_report = " ".join(raw_report.split()).strip()[:MAX_REPORT_CHARS]
+                    for t in player.assigned_tasks:
+                        if t.get("id") == task_id:
+                            t["report"] = cleaned_report
+                            room.last_active = time.time()
+                            save_rooms()
+                            await ws.send_json({
+                                "type": "report_saved",
+                                "task_id": task_id,
+                                "report": cleaned_report,
+                            })
+                            break
+                    continue
+
                 changed, err = handle_player_action(room, player, data)
                 if err:
                     await ws.send_json({"type": "action_error", "message": err})
