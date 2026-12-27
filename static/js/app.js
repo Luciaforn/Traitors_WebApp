@@ -24,6 +24,34 @@ let clockSkewSec = 0; // differenza server_now - client_now
 let nightView = "default"; // "tasks" | "allies" | "role" | "notes" | "guests" | "cover" | "host"
 let lastPhase = null;
 let selectedVotes = new Set();
+let pendingKickPid = null;
+let pendingKickTimer = null;
+
+function createKickButton(player, rerender) {
+  const armed = pendingKickPid === player.pid;
+  const kick = document.createElement("button");
+  kick.type = "button";
+  kick.className = "kick-btn" + (armed ? " armed" : "");
+  kick.title = armed ? `Clicca per confermare l'espulsione di ${player.name}` : `Espelli ${player.name}`;
+  kick.textContent = armed ? "Conferma?" : "Espelli";
+  kick.onclick = (e) => {
+    e.stopPropagation();
+    if (pendingKickPid === player.pid) {
+      clearTimeout(pendingKickTimer);
+      pendingKickPid = null;
+      send({ type: "kick_player", pid: player.pid });
+      return;
+    }
+    pendingKickPid = player.pid;
+    clearTimeout(pendingKickTimer);
+    pendingKickTimer = setTimeout(() => {
+      pendingKickPid = null;
+      rerender();
+    }, 3500);
+    rerender();
+  };
+  return kick;
+}
 
 function saveSession(value) {
   session = value;
@@ -56,8 +84,12 @@ function updateRejoinButton() {
   try {
     const saved = JSON.parse(localStorage.getItem("last_party_session") || "null");
     if (!session?.joined && saved?.code && saved?.token) {
-      const labelName = saved.name ? `${saved.name} · ` : "";
-      btn.textContent = `Rientra in partita (${labelName}${saved.code})`;
+      if (saved.isHost) {
+        btn.textContent = `Rientra come Host (${saved.code})`;
+      } else {
+        const labelName = saved.name ? `${saved.name} · ` : "";
+        btn.textContent = `Rientra in partita (${labelName}${saved.code})`;
+      }
       btn.hidden = false;
       btn.onclick = () => {
         saveSession(saved);
@@ -97,6 +129,8 @@ function goHome(message = "", wipeBackup = false) {
   if (wipeBackup) clearSavedBackupIfMatches(oldCode);
   latestState = null;
   lastPhase = null;
+  pendingKickPid = null;
+  clearTimeout(pendingKickTimer);
   clearTimeout(retryTimer);
   const old = ws;
   ws = null;
@@ -105,8 +139,8 @@ function goHome(message = "", wipeBackup = false) {
   show("home", message);
 }
 
-function askName(created) {
-  $("code-hint").textContent = created ? "Stanza creata! Codice da condividere:" : "Stai entrando nella stanza";
+function askName() {
+  $("code-hint").textContent = "Stai entrando nella stanza";
   showCode(session.code);
   show("name-form");
 }
@@ -164,7 +198,13 @@ function connect(name) {
     if (socket !== ws) return;
     const msg = JSON.parse(event.data);
     if (msg.type === "joined") {
-      saveSession({ ...session, token: msg.token, name: msg.name || name || session.name, joined: true });
+      saveSession({
+        ...session,
+        token: msg.token,
+        name: msg.name || name || session.name,
+        isHost: Boolean(msg.is_host),
+        joined: true,
+      });
       $("message").textContent = "";
     } else if (msg.type === "state") {
       render(msg);
@@ -182,7 +222,9 @@ function connect(name) {
     if (event.code === 4000) {
       goHome("Partita aperta in un'altra scheda.");
     } else if (event.code === 4001) {
-      goHome("Sei stato rimosso dalla stanza dall'host.", true);
+      goHome("Sei stato espulso dalla stanza dall'host.", true);
+    } else if (event.code === 4002) {
+      goHome("L'host ha chiuso la stanza.", true);
     } else if (session?.joined) {
       $("message").textContent = "Connessione persa, riconnessione in corso…";
       retryTimer = setTimeout(() => connect(session?.name), 2000);
@@ -244,6 +286,35 @@ function buildMenuItems(state, isHost) {
   const dd = $("menu-dropdown");
   dd.replaceChildren();
 
+  if (isHost) {
+    $("menu-label").textContent = "Menu Host";
+    const hostItems = [
+      { id: "host", label: "⚙️ Controlli Host" },
+      { id: "guests", label: "👥 Invitati", badge: `${state.players.length}` },
+    ];
+    for (const item of hostItems) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "menu-item" + (nightView === item.id ? " active" : "");
+      const span = document.createElement("span");
+      span.textContent = item.label;
+      btn.appendChild(span);
+      if (item.badge) {
+        const b = document.createElement("span");
+        b.className = "badge";
+        b.textContent = item.badge;
+        btn.appendChild(b);
+      }
+      btn.onclick = () => {
+        nightView = item.id;
+        closeDropdown();
+        renderNight(latestState);
+      };
+      dd.appendChild(btn);
+    }
+    return;
+  }
+
   const isTraitor = state.role === "traitor";
   const isCover = nightView === "cover";
 
@@ -278,11 +349,6 @@ function buildMenuItems(state, isHost) {
     id: "cover",
     label: isCover ? "👁️ Mostra di nuovo ruolo" : "👁️ Copri ruolo (Tavolo)",
   });
-
-  if (isHost) {
-    items.push({ divider: true });
-    items.push({ id: "host", label: "⚙️ Controlli Host" });
-  }
 
   for (const item of items) {
     if (item.divider) {
@@ -324,16 +390,16 @@ function render(state) {
     clockSkewSec = state.server_now - Date.now() / 1000;
   }
 
-  const isHost = state.players.some((p) => p.me && p.host);
+  const isHost = Boolean(state.is_host);
 
   if (state.phase !== lastPhase) {
     if (state.phase === "night") {
-      nightView = state.role === "traitor" ? "tasks" : "role";
+      nightView = isHost ? "host" : state.role === "traitor" ? "tasks" : "role";
     }
     if (state.phase === "voting") {
       selectedVotes = new Set(state.my_votes || []);
     }
-    if (state.phase === "tasks") {
+    if (state.phase === "tasks" && !isHost) {
       populateTaskInputs(state.my_submitted_tasks || []);
     }
     closeDropdown();
@@ -373,7 +439,7 @@ function render(state) {
   }
 
   if (state.phase === "results") {
-    setBodyTheme({ atHome: false, role: state.role, cover: false, hasHud: false });
+    setBodyTheme({ atHome: false, role: isHost ? null : state.role, cover: false, hasHud: false });
     renderResults(state, isHost);
     if ($("results").hidden) show("results");
   }
@@ -385,39 +451,44 @@ let setup = { traitors: 1, tasksPerTraitor: 3, voteTime: "01:00", players: 0 };
 
 function renderLobby(state, isHost) {
   showCode(state.code);
+  $("lobby-host-badge").hidden = !isHost;
+  $("lobby-leave-btn").textContent = isHost ? "Chiudi stanza" : "Esci dalla stanza";
+
   const n = state.players.length;
   $("count").textContent = `${n} ${n === 1 ? "Invitato" : "Invitati"}`;
   $("lobby-settings-summary").textContent =
     `${state.traitors_count} ${state.traitors_count === 1 ? "traditore" : "traditori"} · ` +
     `${state.tasks_per_traitor} task · voto ore ${state.vote_time}`;
 
-  $("players").replaceChildren(
-    ...state.players.map((p) => {
-      const li = document.createElement("li");
-      const span = document.createElement("span");
-      span.className = "player-row-name";
-      const tags = [p.me && "tu", p.host && "host"].filter(Boolean);
-      span.textContent = p.name + (tags.length ? ` (${tags.join(", ")})` : "");
-      if (!p.online) {
-        const off = document.createElement("span");
-        off.className = "offline-tag";
-        off.textContent = " · standby";
-        span.appendChild(off);
-      }
-      li.appendChild(span);
+  if (n === 0) {
+    const emptyLi = document.createElement("li");
+    const emptySpan = document.createElement("span");
+    emptySpan.className = "small-note";
+    emptySpan.textContent = "In attesa che gli invitati entrino col codice…";
+    emptyLi.appendChild(emptySpan);
+    $("players").replaceChildren(emptyLi);
+  } else {
+    $("players").replaceChildren(
+      ...state.players.map((p) => {
+        const li = document.createElement("li");
+        const span = document.createElement("span");
+        span.className = "player-row-name";
+        span.textContent = p.name + (p.me ? " (tu)" : "");
+        if (!p.online) {
+          const off = document.createElement("span");
+          off.className = "offline-tag";
+          off.textContent = " · standby";
+          span.appendChild(off);
+        }
+        li.appendChild(span);
 
-      if (isHost && !p.host) {
-        const kick = document.createElement("button");
-        kick.type = "button";
-        kick.className = "kick-btn";
-        kick.title = `Rimuovi ${p.name}`;
-        kick.textContent = "✕";
-        kick.onclick = () => send({ type: "kick_player", pid: p.pid });
-        li.appendChild(kick);
-      }
-      return li;
-    })
-  );
+        if (isHost) {
+          li.appendChild(createKickButton(p, () => renderLobby(latestState, true)));
+        }
+        return li;
+      })
+    );
+  }
 
   $("open-setup").hidden = !isHost;
   $("start-from-lobby").hidden = !isHost;
@@ -450,9 +521,9 @@ function checkTraitors() {
   const value = /^\d+$/.test(text) ? Number(text) : 0;
   const max = setup.players - 1;
   let error = "";
-  if (max < 1) error = "Servono almeno 2 giocatori.";
+  if (max < 1) error = "Servono almeno 2 invitati per iniziare.";
   else if (value < 1 || value > max) {
-    error = max === 1 ? "Con 2 giocatori il traditore può essere solo 1." : `Scegli un numero da 1 a ${max}.`;
+    error = max === 1 ? "Con 2 invitati il traditore può essere solo 1." : `Scegli un numero da 1 a ${max}.`;
   }
   $("traitors-error").textContent = error;
   return error ? null : value;
@@ -467,30 +538,73 @@ function populateTaskInputs(tasks) {
 }
 
 function renderTasksPhase(state, isHost) {
-  const ready = Boolean(state.my_tasks_ready);
-  $("tasks-editor").hidden = ready;
-  $("tasks-waiting").hidden = !ready;
+  const showWaiting = isHost || Boolean(state.my_tasks_ready);
+  $("tasks-editor").hidden = showWaiting;
+  $("tasks-waiting").hidden = !showWaiting;
 
-  if (ready) {
-    $("my-submitted-list").replaceChildren(
-      ...(state.my_submitted_tasks || []).map((txt, idx) => {
-        const li = document.createElement("li");
-        li.textContent = `${idx + 1}. ${txt}`;
-        return li;
-      })
-    );
+  if (showWaiting) {
+    $("tasks-host-badge").hidden = !isHost;
+    $("tasks-waiting-title").textContent = isHost ? "Raccolta Task in corso" : "Task registrate!";
+    $("my-submitted-list").hidden = isHost;
+    $("edit-tasks-btn").hidden = isHost;
+
+    if (!isHost) {
+      $("my-submitted-list").replaceChildren(
+        ...(state.my_submitted_tasks || []).map((txt, idx) => {
+          const li = document.createElement("li");
+          li.textContent = `${idx + 1}. ${txt}`;
+          return li;
+        })
+      );
+    }
+
     const total = state.players.length;
     const done = state.ready_count || 0;
-    $("tasks-progress").textContent = `Pronti: ${done} / ${total} invitati`;
+    const collected = state.collected_tasks_count || 0;
+    $("tasks-progress").textContent = isHost
+      ? `Pronti: ${done} / ${total} invitati · ${collected} task`
+      : `Pronti: ${done} / ${total} invitati`;
 
     const missing = state.players.filter((p) => !p.tasks_ready).map((p) => p.name);
-    $("tasks-missing-names").textContent = missing.length
-      ? `In attesa di: ${missing.join(", ")}`
-      : "Tutti pronti! Assegnazione ruoli…";
+    $("tasks-missing-names").hidden = isHost;
+    if (!isHost) {
+      $("tasks-missing-names").textContent = missing.length
+        ? `In attesa di: ${missing.join(", ")}`
+        : "Tutti pronti! Assegnazione ruoli…";
+    }
+
+    const hostList = $("tasks-host-players");
+    hostList.hidden = !isHost;
+    if (isHost) {
+      hostList.replaceChildren(
+        ...state.players.map((p) => {
+          const li = document.createElement("li");
+          const span = document.createElement("span");
+          span.className = "player-row-name";
+          span.textContent = p.name;
+          if (!p.online) {
+            const off = document.createElement("span");
+            off.className = "offline-tag";
+            off.textContent = " · standby";
+            span.appendChild(off);
+          }
+
+          const right = document.createElement("span");
+          right.className = "player-row-actions";
+          const st = document.createElement("span");
+          st.className = "guest-status";
+          st.textContent = p.tasks_ready ? "✓ Pronto" : "⏳ Scrive…";
+          right.append(st, createKickButton(p, () => renderTasksPhase(latestState, true)));
+
+          li.append(span, right);
+          return li;
+        })
+      );
+    }
 
     const forceBtn = $("force-start-night");
     forceBtn.hidden = !isHost;
-    forceBtn.disabled = (state.collected_tasks_count || 0) < 1;
+    forceBtn.disabled = collected < 1 || total < 2;
   }
 }
 
@@ -543,14 +657,14 @@ function notesStorageKey() {
 
 function renderNight(state) {
   if (!state) return;
-  const isHost = state.players.some((p) => p.me && p.host);
-  const isTraitor = state.role === "traitor";
-  const isCover = nightView === "cover";
+  const isHost = Boolean(state.is_host);
+  const isTraitor = !isHost && state.role === "traitor";
+  const isCover = !isHost && nightView === "cover";
 
   $("menu-wrap").hidden = false;
   setBodyTheme({
     atHome: false,
-    role: state.role,
+    role: isHost ? null : state.role,
     cover: isCover,
     hasHud: true,
   });
@@ -673,21 +787,54 @@ function renderNight(state) {
     for (const p of state.players) {
       const li = document.createElement("li");
       const span = document.createElement("span");
-      const tags = [p.me && "tu", p.host && "host"].filter(Boolean);
-      span.textContent = p.name + (tags.length ? ` (${tags.join(", ")})` : "");
+      span.className = "player-row-name";
+      span.textContent = p.name + (p.me ? " (tu)" : "");
+      if (!p.online) {
+        const off = document.createElement("span");
+        off.className = "offline-tag";
+        off.textContent = " · standby";
+        span.appendChild(off);
+      }
       li.appendChild(span);
+      if (isHost) {
+        li.appendChild(createKickButton(p, () => renderNight(latestState)));
+      }
       ul.appendChild(li);
     }
     container.append(title, ul);
+    if (isHost) {
+      const backBtn = document.createElement("button");
+      backBtn.type = "button";
+      backBtn.className = "secondary";
+      backBtn.textContent = "Torna ai Controlli Host";
+      backBtn.onclick = () => {
+        nightView = "host";
+        renderNight(latestState);
+      };
+      container.appendChild(backBtn);
+    }
     return;
   }
 
-  if (nightView === "host" && isHost) {
+  if (isHost) {
+    const pill = document.createElement("span");
+    pill.className = "role-pill host-pill";
+    pill.textContent = "🖥️ Regia Host";
+
     const title = document.createElement("h2");
-    title.textContent = "Controlli Host";
+    title.textContent = "Partita in corso";
+
+    const onlineCount = state.players.filter((p) => p.online).length;
+    const summary = document.createElement("p");
+    summary.className = "small-note";
+    summary.textContent =
+      `Stanza ${state.code} · ${state.players.length} invitati (${onlineCount} online) · ` +
+      `${state.traitors_count} ${state.traitors_count === 1 ? "Traditore" : "Traditori"} · ` +
+      `${state.tasks_per_traitor} task a testa. Votazioni alle ${state.vote_time}.`;
+
     const sub = document.createElement("p");
     sub.className = "small-note";
-    sub.textContent = "Puoi anticipare o posticipare l'apertura delle votazioni:";
+    sub.textContent = "Comandi Host per gestire il timer e le votazioni:";
 
     const box = document.createElement("div");
     box.className = "host-controls-box";
@@ -712,8 +859,17 @@ function renderNight(state) {
     voteNow.textContent = "Apri le Votazioni Ora";
     voteNow.onclick = () => send({ type: "start_voting_now" });
 
-    box.append(row, voteNow);
-    container.append(title, sub, box);
+    const guestsBtn = document.createElement("button");
+    guestsBtn.type = "button";
+    guestsBtn.className = "secondary";
+    guestsBtn.textContent = `Gestisci / Espelli Invitati (${state.players.length})`;
+    guestsBtn.onclick = () => {
+      nightView = "guests";
+      renderNight(latestState);
+    };
+
+    box.append(row, voteNow, guestsBtn);
+    container.append(pill, title, summary, sub, box);
     return;
   }
 
@@ -769,12 +925,12 @@ function renderNight(state) {
 
 function renderVoting(state, isHost) {
   const nRequired = state.traitors_count;
-  const alreadyVoted = Boolean(state.my_voted);
+  const showWaiting = isHost || Boolean(state.my_voted);
 
-  $("voting-ballot").hidden = alreadyVoted;
-  $("voting-done").hidden = !alreadyVoted;
+  $("voting-ballot").hidden = showWaiting;
+  $("voting-done").hidden = !showWaiting;
 
-  if (!alreadyVoted) {
+  if (!showWaiting) {
     const parola = nRequired === 1 ? "1 sospettato" : `${nRequired} sospettati diversi`;
     $("voting-instruction").textContent = `Ci sono ${nRequired} Traditori in partita: vota ${parola}.`;
 
@@ -825,14 +981,52 @@ function renderVoting(state, isHost) {
     submitBtn.textContent =
       nRequired === 1 ? "Sigilla il Voto" : `Sigilla i ${nRequired} Voti`;
   } else {
-    const pidToName = Object.fromEntries(state.players.map((p) => [p.pid, p.name]));
-    const votedNames = (state.my_votes || []).map((pid) => pidToName[pid] || "?");
-    $("my-votes-summary").textContent = `Hai votato: ${votedNames.join(", ")}`;
+    $("voting-host-badge").hidden = !isHost;
+    $("voting-done-title").textContent = isHost ? "La Tavola Rotonda — Votazioni" : "Voto sigillato";
+    $("my-votes-summary").hidden = isHost;
+    if (!isHost) {
+      const pidToName = Object.fromEntries(state.players.map((p) => [p.pid, p.name]));
+      const votedNames = (state.my_votes || []).map((pid) => pidToName[pid] || "?");
+      $("my-votes-summary").textContent = `Hai votato: ${votedNames.join(", ")}`;
+    }
     $("voting-progress").textContent = `Hanno votato: ${state.voted_count || 0} / ${state.players.length}`;
     const missing = state.players.filter((p) => !p.voted).map((p) => p.name);
-    $("voting-missing").textContent = missing.length
-      ? `Mancano: ${missing.join(", ")}`
-      : "Tutti hanno votato!";
+    $("voting-missing").hidden = isHost;
+    if (!isHost) {
+      $("voting-missing").textContent = missing.length
+        ? `Mancano: ${missing.join(", ")}`
+        : "Tutti hanno votato!";
+    }
+
+    const hostList = $("voting-host-players");
+    hostList.hidden = !isHost;
+    if (isHost) {
+      hostList.replaceChildren(
+        ...state.players.map((p) => {
+          const li = document.createElement("li");
+          const span = document.createElement("span");
+          span.className = "player-row-name";
+          span.textContent = p.name;
+          if (!p.online) {
+            const off = document.createElement("span");
+            off.className = "offline-tag";
+            off.textContent = " · standby";
+            span.appendChild(off);
+          }
+
+          const right = document.createElement("span");
+          right.className = "player-row-actions";
+          const st = document.createElement("span");
+          st.className = "guest-status";
+          st.textContent = p.voted ? "✓ Votato" : "⏳ Attesa";
+          right.append(st, createKickButton(p, () => renderVoting(latestState, true)));
+
+          li.append(span, right);
+          return li;
+        })
+      );
+    }
+
     $("finish-voting-btn").hidden = !isHost;
   }
 }
@@ -860,7 +1054,7 @@ function renderResults(state, isHost) {
         ? `🗡️ Vince il Traditore ${winners}!`
         : `🗡️ Vincono i Traditori: ${winners}!`;
     $("results-sub").textContent =
-      "Hanno completato tutte le task entro l'01:00 senza finire tra i più votati!";
+      `Hanno completato tutte le task entro le ${state.vote_time} senza finire tra i più votati!`;
   }
 
   $("traitors-reveal").replaceChildren(
@@ -905,6 +1099,9 @@ function renderResults(state, isHost) {
       const roleIcon = entry.role === "traitor" ? "🗡️ " : "🏮 ";
       left.textContent = `${roleIcon}${entry.name}`;
 
+      const rightWrap = document.createElement("span");
+      rightWrap.className = "player-row-actions";
+
       const right = document.createElement("span");
       const vLabel = `${entry.votes} ${entry.votes === 1 ? "voto" : "voti"}`;
       if (entry.unmasked) {
@@ -913,12 +1110,17 @@ function renderResults(state, isHost) {
       } else {
         right.textContent = vLabel;
       }
-      li.append(left, right);
+      rightWrap.appendChild(right);
+      if (isHost) {
+        rightWrap.appendChild(createKickButton(entry, () => renderResults(latestState, true)));
+      }
+      li.append(left, rightWrap);
       return li;
     })
   );
 
   $("play-again-btn").hidden = !isHost;
+  $("results-leave-btn").textContent = isHost ? "Chiudi stanza" : "Torna alla schermata iniziale";
 }
 
 $("play-again-btn").onclick = () => send({ type: "play_again" });
@@ -927,8 +1129,9 @@ $("play-again-btn").onclick = () => send({ type: "play_again" });
 
 $("create").onclick = (e) =>
   withButton(e.target, async () => {
-    saveSession(await api("/api/rooms", { method: "POST" }));
-    askName(true);
+    const res = await api("/api/rooms", { method: "POST" });
+    saveSession({ code: res.code, token: res.token, isHost: true, name: "Host", joined: false });
+    connect("Host");
   });
 
 $("go-join").onclick = () => show("code-form");
@@ -938,8 +1141,9 @@ $("code-form").onsubmit = (e) => {
   withButton(e.submitter, async () => {
     const code = $("code").value.trim().toUpperCase();
     if (!code) throw new Error("Inserisci il codice.");
-    saveSession(await api(`/api/rooms/${encodeURIComponent(code)}`));
-    askName(false);
+    const res = await api(`/api/rooms/${encodeURIComponent(code)}`);
+    saveSession({ code: res.code, isHost: false, joined: false });
+    askName();
   });
 };
 
@@ -1033,4 +1237,5 @@ clockTimer = setInterval(updateHudClock, 1000);
 updateRejoinButton();
 
 if (session?.joined) connect(session.name);
-else if (session?.code) askName(Boolean(session.token));
+else if (session?.code && session?.isHost) connect("Host");
+else if (session?.code) askName();

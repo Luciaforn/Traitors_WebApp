@@ -75,6 +75,8 @@ class Player:
 class Room:
     code: str
     host_token: str
+    # Connessione WebSocket del computer Host (non è un giocatore: né Leale né Traditore)
+    host_ws: web.WebSocketResponse | None = field(default=None, repr=False, compare=False)
     # Fasi: "lobby" -> "setup" -> "tasks" -> "night" -> "voting" -> "results"
     phase: str = "lobby"
     traitors: int = 1
@@ -82,6 +84,7 @@ class Room:
     vote_time: str = "01:00"
     voting_deadline_ts: float | None = None
     players: dict[str, Player] = field(default_factory=dict)
+    kicked_tokens: set[str] = field(default_factory=set)
     last_active: float = field(default_factory=time.time)
 
     @property
@@ -89,8 +92,12 @@ class Room:
         return [p for p in self.players.values() if p.ws is not None]
 
     @property
+    def has_connections(self) -> bool:
+        return self.host_ws is not None or any(p.ws is not None for p in self.players.values())
+
+    @property
     def max_traitors(self) -> int:
-        """Deve restare almeno un leale."""
+        """Deve restare almeno un leale tra gli invitati giocanti."""
         return max(1, len(self.players) - 1)
 
     def to_dict(self) -> dict:
@@ -103,6 +110,7 @@ class Room:
             "vote_time": self.vote_time,
             "voting_deadline_ts": self.voting_deadline_ts,
             "last_active": self.last_active,
+            "kicked_tokens": list(self.kicked_tokens),
             "players": [p.to_dict() for p in self.players.values()],
         }
 
@@ -116,10 +124,14 @@ class Room:
             tasks_per_traitor=int(d.get("tasks_per_traitor", 3)),
             vote_time=d.get("vote_time", "01:00"),
             voting_deadline_ts=d.get("voting_deadline_ts"),
+            kicked_tokens=set(d.get("kicked_tokens", [])),
             last_active=float(d.get("last_active", time.time())),
         )
         for pd in d.get("players", []):
             p = Player.from_dict(pd)
+            # Ignora eventuali vecchi salvataggi in cui l'host era registrato tra i giocatori
+            if p.token == room.host_token:
+                continue
             room.players[p.token] = p
         return room
 
@@ -172,7 +184,6 @@ def compute_results(room: Room) -> dict:
     """
     votes_by_pid: dict[str, int] = {p.pid: 0 for p in room.players.values()}
     voters_by_pid: dict[str, list[str]] = {p.pid: [] for p in room.players.values()}
-    pid_to_player: dict[str, Player] = {p.pid: p for p in room.players.values()}
 
     for voter in room.players.values():
         if not voter.voted:
@@ -183,13 +194,21 @@ def compute_results(room: Room) -> dict:
                 voters_by_pid[target_pid].append(voter.name)
 
     sorted_counts = sorted(votes_by_pid.values(), reverse=True)
-    n_traitors = max(1, min(room.traitors, len(room.players) - 1))
-    cutoff = sorted_counts[min(n_traitors, len(sorted_counts)) - 1] if sorted_counts else 0
-
-    if cutoff > 0:
-        unmasked_pids = {pid for pid, c in votes_by_pid.items() if c >= cutoff}
+    actual_traitors = sum(1 for p in room.players.values() if p.role == "traitor")
+    if actual_traitors > 0 and len(room.players) >= 2:
+        n_traitors = max(1, min(room.traitors, len(room.players) - 1))
     else:
-        unmasked_pids = {pid for pid, c in votes_by_pid.items() if c > 0}
+        n_traitors = 0
+
+    if n_traitors > 0 and sorted_counts:
+        cutoff = sorted_counts[min(n_traitors, len(sorted_counts)) - 1]
+        if cutoff > 0:
+            unmasked_pids = {pid for pid, c in votes_by_pid.items() if c >= cutoff}
+        else:
+            unmasked_pids = {pid for pid, c in votes_by_pid.items() if c > 0}
+    else:
+        cutoff = 0
+        unmasked_pids = set()
 
     leaderboard = []
     winning_traitors = []
@@ -236,14 +255,18 @@ def compute_results(room: Room) -> dict:
     }
 
 
-def build_state_for(room: Room, me: Player) -> dict:
-    is_host = me.token == room.host_token
-    n_traitors = min(room.traitors, room.max_traitors)
+def build_state_for(room: Room, me: Player | None = None, is_host: bool = False) -> dict:
+    if room.phase in ("night", "voting", "results"):
+        n_traitors = max(0, min(room.traitors, len(room.players)))
+    else:
+        n_traitors = min(room.traitors, room.max_traitors)
 
     state: dict = {
         "type": "state",
         "code": room.code,
         "phase": room.phase,
+        "is_host": is_host,
+        "host_online": room.host_ws is not None,
         "server_now": time.time(),
         "vote_time": room.vote_time,
         "voting_deadline_ts": room.voting_deadline_ts,
@@ -253,8 +276,7 @@ def build_state_for(room: Room, me: Player) -> dict:
             {
                 "pid": p.pid,
                 "name": p.name,
-                "host": p.token == room.host_token,
-                "me": p is me,
+                "me": me is not None and p is me,
                 "online": p.ws is not None,
                 "tasks_ready": p.tasks_ready,
                 "voted": p.voted,
@@ -267,48 +289,64 @@ def build_state_for(room: Room, me: Player) -> dict:
         state["traitors"] = n_traitors
 
     if room.phase == "tasks":
-        state["my_submitted_tasks"] = me.submitted_tasks
-        state["my_tasks_ready"] = me.tasks_ready
         state["ready_count"] = sum(1 for p in room.players.values() if p.tasks_ready)
         state["collected_tasks_count"] = sum(len(p.submitted_tasks) for p in room.players.values())
+        if me is not None:
+            state["my_submitted_tasks"] = me.submitted_tasks
+            state["my_tasks_ready"] = me.tasks_ready
+        else:
+            state["my_submitted_tasks"] = []
+            state["my_tasks_ready"] = True
 
     elif room.phase in ("night", "voting"):
-        state["role"] = me.role
-        if me.role == "traitor":
-            state["my_tasks"] = me.assigned_tasks
-            state["fellow_traitors"] = [
-                {"pid": p.pid, "name": p.name, "me": p is me}
-                for p in room.players.values()
-                if p.role == "traitor"
-            ]
+        if is_host:
+            state["role"] = "host"
+        elif me is not None:
+            state["role"] = me.role
+            if me.role == "traitor":
+                state["my_tasks"] = me.assigned_tasks
+                state["fellow_traitors"] = [
+                    {"pid": p.pid, "name": p.name, "me": p is me}
+                    for p in room.players.values()
+                    if p.role == "traitor"
+                ]
         if room.phase == "voting":
-            state["my_votes"] = me.votes
-            state["my_voted"] = me.voted
             state["voted_count"] = sum(1 for p in room.players.values() if p.voted)
+            if me is not None:
+                state["my_votes"] = me.votes
+                state["my_voted"] = me.voted
+            else:
+                state["my_votes"] = []
+                state["my_voted"] = True
 
     elif room.phase == "results":
-        state["role"] = me.role
+        state["role"] = "host" if is_host else (me.role if me is not None else "loyal")
         state["results"] = compute_results(room)
 
     return state
 
 
 async def broadcast(room: Room) -> None:
-    """Invia a ogni giocatore collegato lo stato personalizzato per il suo ruolo."""
+    """Invia all'host e a ogni giocatore collegato lo stato personalizzato per il suo ruolo."""
     room.last_active = time.time()
     save_rooms()
+    if room.host_ws is not None:
+        try:
+            await room.host_ws.send_json(build_state_for(room, me=None, is_host=True))
+        except (ConnectionError, RuntimeError):
+            pass
     for me in list(room.online):
         if me.ws is None:
             continue
         try:
-            await me.ws.send_json(build_state_for(room, me))
+            await me.ws.send_json(build_state_for(room, me=me, is_host=False))
         except (ConnectionError, RuntimeError):
             pass
 
 
 def start_tasks_phase(room: Room) -> tuple[bool, str]:
     if len(room.players) < 2:
-        return False, "Servono almeno 2 giocatori per iniziare."
+        return False, "Servono almeno 2 invitati per iniziare."
     room.traitors = min(max(1, room.traitors), room.max_traitors)
     room.tasks_per_traitor = min(max(1, room.tasks_per_traitor), MAX_TASKS_PER_TRAITOR)
     for p in room.players.values():
@@ -326,11 +364,11 @@ def start_tasks_phase(room: Room) -> tuple[bool, str]:
 def start_night_phase(room: Room) -> tuple[bool, str]:
     players_list = list(room.players.values())
     if len(players_list) < 2:
-        return False, "Servono almeno 2 giocatori."
+        return False, "Servono almeno 2 invitati."
 
     total_submitted = sum(len(p.submitted_tasks) for p in players_list)
     if total_submitted == 0:
-        return False, "Serve almeno una task inviata dai partecipanti prima di iniziare."
+        return False, "Serve almeno una task inviata dagli invitati prima di iniziare."
 
     rng = secrets.SystemRandom()
     num_traitors = min(max(1, room.traitors), len(players_list) - 1)
@@ -435,7 +473,7 @@ async def create_room(request: web.Request) -> web.Response:
             break
     room = rooms[code] = Room(code, host_token=secrets.token_urlsafe(16))
     save_rooms()
-    return web.json_response({"code": code, "token": room.host_token})
+    return web.json_response({"code": code, "token": room.host_token, "is_host": True})
 
 
 async def check_room(request: web.Request) -> web.Response:
@@ -465,20 +503,19 @@ async def api_generate_task(request: web.Request) -> web.Response:
     return web.json_response({"task": task_text, "source": source})
 
 
-def join(data: dict) -> tuple[Room | None, Player | None, str | None]:
-    """Restituisce (stanza, giocatore, None) oppure (None, None, errore)."""
-    room = rooms.get(str(data.get("code", "")).upper())
-    if room is None:
-        return None, None, "Questa stanza non esiste più."
+def join_player(room: Room, data: dict) -> tuple[Player | None, str | None]:
+    """Registra o riconnette un invitato giocante (l'host non entra mai in room.players)."""
     token = str(data.get("token") or "")
-    if token in room.players:
-        return room, room.players[token], None
+    if token and token in room.kicked_tokens:
+        return None, "Sei stato espulso dalla stanza dall'host."
+    if token and token in room.players:
+        return room.players[token], None
 
     name = " ".join(str(data.get("name", "")).split())
     if not name:
-        return None, None, "Inserisci il tuo nome."
+        return None, "Inserisci il tuo nome."
     if len(name) > MAX_NAME:
-        return None, None, f"Il nome può avere al massimo {MAX_NAME} caratteri."
+        return None, f"Il nome può avere al massimo {MAX_NAME} caratteri."
 
     same_name = next(
         (p for p in room.players.values() if p.name.casefold() == name.casefold()),
@@ -486,22 +523,97 @@ def join(data: dict) -> tuple[Room | None, Player | None, str | None]:
     )
     if same_name is not None:
         if same_name.ws is not None:
-            return None, None, "Questo nome è già stato preso."
+            return None, "Questo nome è già stato preso."
         # Era scollegato (es. ha chiuso il browser): rientrando con lo stesso nome recupera ruolo e task!
-        return room, same_name, None
+        return same_name, None
 
     if room.phase not in ("lobby", "setup"):
         return (
             None,
-            None,
             "La partita è già iniziata! Se eri già dentro, scrivi esattamente il nome che avevi scelto.",
         )
 
-    if token != room.host_token:
-        token = secrets.token_urlsafe(16)
+    new_token = secrets.token_urlsafe(16)
+    while new_token == room.host_token or new_token in room.players:
+        new_token = secrets.token_urlsafe(16)
     pid = secrets.token_hex(4)
-    player = room.players[token] = Player(token=token, pid=pid, name=name)
-    return room, player, None
+    player = room.players[new_token] = Player(token=new_token, pid=pid, name=name)
+    return player, None
+
+
+def reset_room_to_lobby(room: Room) -> None:
+    """Riporta la stanza in lobby mantenendo gli invitati rimasti."""
+    for p in room.players.values():
+        p.submitted_tasks = []
+        p.tasks_ready = False
+        p.role = "loyal"
+        p.assigned_tasks = []
+        p.votes = []
+        p.voted = False
+    room.voting_deadline_ts = None
+    room.phase = "lobby"
+    room.traitors = max(1, min(room.traitors or 1, room.max_traitors))
+
+
+def kick_player_from_room(room: Room, target_pid: str) -> tuple[bool, str]:
+    """Espelle un invitato in qualsiasi fase della partita, aggiornando conteggi e condizioni di fine."""
+    target = next((p for p in room.players.values() if p.pid == target_pid), None)
+    if target is None:
+        return False, ""
+
+    old_ws, target.ws = target.ws, None
+    del room.players[target.token]
+    room.kicked_tokens.add(target.token)
+    if old_ws is not None:
+        asyncio.create_task(old_ws.close(code=4001))
+
+    if room.phase in ("lobby", "setup"):
+        room.traitors = max(1, min(room.traitors, room.max_traitors))
+        return True, ""
+
+    if room.phase == "tasks":
+        room.traitors = max(1, min(room.traitors, room.max_traitors))
+        if len(room.players) < 2:
+            reset_room_to_lobby(room)
+            return True, ""
+        total_submitted = sum(len(p.submitted_tasks) for p in room.players.values())
+        if all(p.tasks_ready for p in room.players.values()) and total_submitted > 0:
+            start_night_phase(room)
+        return True, ""
+
+    if room.phase in ("night", "voting"):
+        if len(room.players) < 2:
+            reset_room_to_lobby(room)
+            return True, ""
+        actual_traitors = sum(1 for p in room.players.values() if p.role == "traitor")
+        actual_loyals = len(room.players) - actual_traitors
+        if actual_loyals == 0:
+            reset_room_to_lobby(room)
+            return True, ""
+        if actual_traitors == 0:
+            room.traitors = 0
+            room.phase = "results"
+            return True, ""
+
+        room.traitors = actual_traitors
+        if room.phase == "voting":
+            for p in room.players.values():
+                if target.pid in p.votes:
+                    p.votes = [pid for pid in p.votes if pid != target.pid]
+                if p.voted:
+                    if len(p.votes) > room.traitors:
+                        p.votes = p.votes[:room.traitors]
+                    elif len(p.votes) < room.traitors:
+                        p.voted = False
+            if all(p.voted for p in room.players.values()):
+                room.phase = "results"
+        return True, ""
+
+    if room.phase == "results":
+        room.traitors = max(1, min(room.traitors or 1, room.max_traitors))
+        return True, ""
+
+    return True, ""
 
 
 def handle_host_action(room: Room, data: dict) -> tuple[bool, str]:
@@ -516,16 +628,8 @@ def handle_host_action(room: Room, data: dict) -> tuple[bool, str]:
         room.phase = "lobby"
         return True, ""
 
-    if kind == "kick_player" and room.phase in ("lobby", "setup"):
-        target_pid = str(data.get("pid") or "")
-        target = next((p for p in room.players.values() if p.pid == target_pid), None)
-        if target is None or target.token == room.host_token:
-            return False, ""
-        del room.players[target.token]
-        if target.ws is not None:
-            asyncio.create_task(target.ws.close(code=4001))
-        room.traitors = min(room.traitors, room.max_traitors)
-        return True, ""
+    if kind == "kick_player":
+        return kick_player_from_room(room, str(data.get("pid") or ""))
 
     if kind == "set_traitors" and room.phase == "setup":
         value = data.get("traitors")
@@ -571,23 +675,14 @@ def handle_host_action(room: Room, data: dict) -> tuple[bool, str]:
         return True, ""
 
     if kind == "play_again" and room.phase == "results":
-        for p in room.players.values():
-            p.submitted_tasks = []
-            p.tasks_ready = False
-            p.role = "loyal"
-            p.assigned_tasks = []
-            p.votes = []
-            p.voted = False
-        room.voting_deadline_ts = None
-        room.phase = "lobby"
-        room.traitors = min(room.traitors, room.max_traitors)
+        reset_room_to_lobby(room)
         return True, ""
 
     return False, ""
 
 
 def handle_player_action(room: Room, player: Player, data: dict) -> tuple[bool, str]:
-    """Azioni disponibili a tutti i partecipanti (invio task, spunta task traditore, voto)."""
+    """Azioni disponibili a tutti gli invitati giocanti (invio task, spunta task traditore, voto)."""
     kind = data.get("type")
 
     if kind == "submit_tasks" and room.phase == "tasks":
@@ -596,7 +691,7 @@ def handle_player_action(room: Room, player: Player, data: dict) -> tuple[bool, 
             return False, err
         player.submitted_tasks = tasks
         player.tasks_ready = True
-        # Se tutti i partecipanti nella stanza hanno confermato, parte subito la notte!
+        # Se tutti gli invitati nella stanza hanno confermato, parte subito la notte!
         if all(p.tasks_ready for p in room.players.values()) and len(room.players) >= 2:
             start_night_phase(room)
         return True, ""
@@ -635,11 +730,21 @@ def handle_player_action(room: Room, player: Player, data: dict) -> tuple[bool, 
     return False, ""
 
 
+async def close_room_by_host(room: Room) -> None:
+    """Chiude definitivamente la stanza quando l'host esce volontariamente."""
+    rooms.pop(room.code, None)
+    save_rooms()
+    for p in list(room.players.values()):
+        if p.ws is not None:
+            asyncio.create_task(p.ws.close(code=4002))
+
+
 async def websocket(request: web.Request) -> web.WebSocketResponse:
     ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16384)
     await ws.prepare(request)
     room: Room | None = None
     player: Player | None = None
+    is_host_conn = False
     try:
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
@@ -651,41 +756,79 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
             if not isinstance(data, dict):
                 continue
 
-            if data.get("type") == "join" and player is None:
-                room, player, error = join(data)
-                if error or room is None or player is None:
-                    await ws.send_json({"type": "error", "message": error or "Errore."})
+            if data.get("type") == "join" and player is None and not is_host_conn:
+                target_room = rooms.get(str(data.get("code", "")).upper())
+                if target_room is None:
+                    await ws.send_json({"type": "error", "message": "Questa stanza non esiste più."})
                     continue
-                old, player.ws = player.ws, ws
-                await ws.send_json({"type": "joined", "token": player.token, "name": player.name})
-                if old is not None:
-                    asyncio.create_task(old.close(code=4000))
-                await broadcast(room)
 
-            elif data.get("type") == "leave" and player is not None and room is not None:
-                # Durante la partita iniziata chi esce può comunque rientrare col nome; in lobby viene rimosso
-                if room.phase in ("lobby", "setup"):
+                token = str(data.get("token") or "")
+                if token and token == target_room.host_token:
+                    room = target_room
+                    is_host_conn = True
+                    old, room.host_ws = room.host_ws, ws
+                    await ws.send_json({
+                        "type": "joined",
+                        "token": room.host_token,
+                        "name": "Host",
+                        "is_host": True,
+                    })
+                    if old is not None:
+                        asyncio.create_task(old.close(code=4000))
+                    await broadcast(room)
+                else:
+                    joined_player, error = join_player(target_room, data)
+                    if error or joined_player is None:
+                        await ws.send_json({"type": "error", "message": error or "Errore."})
+                        continue
+                    room = target_room
+                    player = joined_player
+                    old, player.ws = player.ws, ws
+                    await ws.send_json({
+                        "type": "joined",
+                        "token": player.token,
+                        "name": player.name,
+                        "is_host": False,
+                    })
+                    if old is not None:
+                        asyncio.create_task(old.close(code=4000))
+                    await broadcast(room)
+
+            elif data.get("type") == "leave" and room is not None:
+                if is_host_conn:
+                    await close_room_by_host(room)
+                elif player is not None and room.phase in ("lobby", "setup"):
                     room.players.pop(player.token, None)
-                    if player.token == room.host_token and room.players:
-                        candidates = room.online or list(room.players.values())
-                        room.host_token = candidates[0].token
                     room.traitors = min(room.traitors, room.max_traitors)
                 break
 
+            elif is_host_conn and room is not None:
+                changed, err = handle_host_action(room, data)
+                if err:
+                    await ws.send_json({"type": "action_error", "message": err})
+                elif changed:
+                    await broadcast(room)
+
             elif player is not None and room is not None:
                 changed, err = handle_player_action(room, player, data)
-                if not changed and not err and player.token == room.host_token:
-                    changed, err = handle_host_action(room, data)
                 if err:
                     await ws.send_json({"type": "action_error", "message": err})
                 elif changed:
                     await broadcast(room)
     finally:
-        if player is not None and room is not None:
-            if player.ws is ws:
+        if is_host_conn and room is not None:
+            was_attached = room.host_ws is ws
+            if was_attached:
+                room.host_ws = None
+            room.last_active = time.time()
+            if was_attached and room.code in rooms:
+                await broadcast(room)
+        elif player is not None and room is not None:
+            was_attached = player.ws is ws
+            if was_attached:
                 player.ws = None
             room.last_active = time.time()
-            if room.code in rooms:
+            if was_attached and room.code in rooms:
                 await broadcast(room)
     await ws.close()
     return ws
@@ -711,7 +854,7 @@ async def background_ticker() -> None:
             last_cleanup = now
             dirty = False
             for room in list(rooms.values()):
-                if any(p.ws is not None for p in room.players.values()):
+                if room.has_connections:
                     room.last_active = now
                 elif now - room.last_active > ROOM_TTL:
                     del rooms[room.code]

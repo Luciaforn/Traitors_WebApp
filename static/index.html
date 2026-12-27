@@ -7,7 +7,7 @@
   <link rel="icon" href="data:,">
   <link rel="preload" as="image" href="/static/img/villaggio.jpg">
   <link rel="preload" as="image" href="/static/img/pergamena.png">
-  <link rel="stylesheet" href="/static/css/style.css?v=4">
+  <link rel="stylesheet" href="/static/css/style.css?v=5">
 </head>
 <body class="at-home">
   <!-- Bagliori sopra le stelle dell'immagine: left/top sono percentuali dell'immagine -->
@@ -75,6 +75,7 @@
 
     <!-- 4. Lobby d'attesa -->
     <section id="lobby" hidden>
+      <span id="lobby-host-badge" class="role-pill host-pill" hidden>🖥️ Regia Host (non giocante)</span>
       <p class="small-note">Codice da condividere</p>
       <p class="room-code"></p>
       <h2 id="count"></h2>
@@ -82,7 +83,7 @@
       <ul id="players"></ul>
       <button id="start-from-lobby" hidden>Inizia partita</button>
       <button id="open-setup" class="secondary" hidden>Setup della partita</button>
-      <button class="secondary leave">Esci dalla stanza</button>
+      <button id="lobby-leave-btn" class="secondary leave">Esci dalla stanza</button>
     </section>
 
     <!-- 5. Setup (solo Host) -->
@@ -162,10 +163,12 @@
       </div>
 
       <div id="tasks-waiting" class="subview" hidden>
-        <h2>Task registrate!</h2>
+        <span id="tasks-host-badge" class="role-pill host-pill" hidden>🖥️ Regia Host</span>
+        <h2 id="tasks-waiting-title">Task registrate!</h2>
         <ul id="my-submitted-list" class="submitted-preview"></ul>
         <p id="tasks-progress" class="progress-badge"></p>
         <p id="tasks-missing-names" class="small-note"></p>
+        <ul id="tasks-host-players" hidden></ul>
         <button type="button" id="edit-tasks-btn" class="secondary">Modifica le mie task</button>
         <button type="button" id="force-start-night" hidden>Distribuisci ruoli ora</button>
       </div>
@@ -188,10 +191,12 @@
       </div>
 
       <div id="voting-done" class="subview" hidden>
-        <h2>Voto sigillato</h2>
+        <span id="voting-host-badge" class="role-pill host-pill" hidden>🖥️ Regia Host</span>
+        <h2 id="voting-done-title">Voto sigillato</h2>
         <p id="my-votes-summary" class="small-note"></p>
         <p id="voting-progress" class="progress-badge"></p>
         <p id="voting-missing" class="small-note"></p>
+        <ul id="voting-host-players" hidden></ul>
         <button type="button" id="finish-voting-btn" hidden>Chiudi votazioni e svela esito</button>
       </div>
     </section>
@@ -212,11 +217,11 @@
       </div>
 
       <button type="button" id="play-again-btn" hidden>Nuova partita nella stanza</button>
-      <button type="button" class="secondary leave">Torna alla schermata iniziale</button>
+      <button type="button" id="results-leave-btn" class="secondary leave">Torna alla schermata iniziale</button>
     </section>
 
     <p id="message" role="alert"></p>
   </main>
-  <script src="/static/js/app.js?v=3"></script>
+  <script src="/static/js/app.js?v=5"></script>
 </body>
 </html>

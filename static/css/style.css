@@ -252,15 +252,37 @@ li {
   gap: .4rem;
 }
 .player-row-name { text-align: left; }
+.player-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  flex-shrink: 0;
+}
+.guest-status {
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .8rem;
+  opacity: .82;
+}
 .offline-tag { font-size: .82rem; opacity: .68; font-style: italic; }
 .kick-btn {
   min-width: 0;
-  padding: .1rem .45rem;
-  font-size: .85rem;
+  padding: .18rem .52rem;
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .78rem;
+  font-weight: 600;
   background: transparent;
   color: var(--wax);
-  border: 1px solid #7a1f1670;
+  border: 1px solid #7a1f1678;
   border-radius: .35rem;
+  flex-shrink: 0;
+}
+.kick-btn:hover {
+  background: rgba(122, 31, 22, .12);
+}
+.kick-btn.armed {
+  background: var(--wax);
+  color: var(--cream);
+  border-color: var(--wax);
 }
 
 /* Controlli Setup */
@@ -352,6 +374,7 @@ li {
 }
 .role-pill.traitor { background: var(--wax); color: var(--cream); }
 .role-pill.loyal { background: #3a221022; color: var(--ink); border: 1px solid #3a221060; }
+.role-pill.host-pill { background: #101b29eb; color: var(--gold); border: 1px solid #3a221080; }
 
 .task-checklist {
   width: 100%;
