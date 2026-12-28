@@ -21,8 +21,9 @@ let clockTimer = null;
 
 let latestState = null;
 let clockSkewSec = 0; // differenza server_now - client_now
-let nightView = "default"; // "tasks" | "allies" | "role" | "notes" | "guests" | "cover" | "host"
+let nightView = "default"; // "offer" | "tasks" | "allies" | "role" | "notes" | "guests" | "cover" | "host"
 let lastPhase = null;
+let lastRole = null;
 let selectedVotes = new Set();
 let pendingKickPid = null;
 let pendingKickTimer = null;
@@ -50,7 +51,7 @@ function scheduleReportSave(taskId, text, statusEl) {
   const tid = setTimeout(() => {
     reportTimers.delete(taskId);
     send({ type: "set_task_report", task_id: taskId, report: text });
-  }, 450);
+  }, 250);
   reportTimers.set(taskId, tid);
 }
 
@@ -130,10 +131,9 @@ function updateRejoinButton() {
   btn.hidden = true;
 }
 
-function setBodyTheme({ atHome = false, role = null, cover = false, hasHud = false }) {
+function setBodyTheme({ atHome = false, traitorOffer = false, cover = false, hasHud = false }) {
   document.body.classList.toggle("at-home", atHome);
-  document.body.classList.toggle("role-traitor", role === "traitor");
-  document.body.classList.toggle("role-loyal", role === "loyal");
+  document.body.classList.toggle("traitor-offer-bg", traitorOffer);
   document.body.classList.toggle("cover-mode", cover);
   document.body.classList.toggle("has-hud", hasHud);
   $("hud").hidden = !hasHud;
@@ -141,6 +141,7 @@ function setBodyTheme({ atHome = false, role = null, cover = false, hasHud = fal
 
 function show(screen, message = "") {
   for (const id of SCREENS) $(id).hidden = id !== screen;
+  $(screen)?.querySelector(".parchment-scroll")?.scrollTo(0, 0);
   if (screen === "home" || screen === "code-form" || screen === "name-form") {
     setBodyTheme({ atHome: screen === "home" });
   }
@@ -156,6 +157,7 @@ function goHome(message = "", wipeBackup = false) {
   if (wipeBackup) clearSavedBackupIfMatches(oldCode);
   latestState = null;
   lastPhase = null;
+  lastRole = null;
   pendingKickPid = null;
   clearTimeout(pendingKickTimer);
   for (const timerId of reportTimers.values()) clearTimeout(timerId);
@@ -381,7 +383,7 @@ function buildMenuItems(state, isHost) {
   if (isTraitor) {
     const tasks = state.my_tasks || [];
     const done = tasks.filter((t) => t.done).length;
-    const alliesCount = (state.fellow_traitors || []).length;
+    const alliesCount = (state.fellow_traitors || []).length + (state.pending_traitors_count || 0);
     items.push({ id: "tasks", label: "📜 Le mie Task", badge: `${done}/${tasks.length}` });
     items.push({ id: "allies", label: "🗡️ Altri Traditori", badge: `${alliesCount}` });
     items.push({ id: "role", label: "🎭 Il mio Ruolo" });
@@ -448,7 +450,13 @@ function render(state) {
       openRecapDrawers.clear();
     }
     if (state.phase === "night") {
-      nightView = isHost ? "host" : state.role === "traitor" ? "tasks" : "role";
+      if (isHost) nightView = "host";
+      else if (state.role === "traitor_offer" || state.traitor_offer) nightView = "offer";
+      else if (state.role === "traitor") nightView = "tasks";
+      else nightView = "role";
+      lastRole = state.role;
+    } else {
+      lastRole = null;
     }
     if (state.phase === "voting") {
       selectedVotes = new Set(state.my_votes || []);
@@ -458,6 +466,18 @@ function render(state) {
     }
     closeDropdown();
     lastPhase = state.phase;
+  } else if (state.phase === "night" && !isHost && state.role !== lastRole) {
+    flushPendingReports();
+    closeDropdown();
+    if (state.role === "traitor_offer" || state.traitor_offer) {
+      nightView = "offer";
+    } else if (state.role === "traitor") {
+      nightView = "tasks";
+    } else {
+      nightView = "role";
+    }
+    lastRole = state.role;
+    $("night")?.querySelector(".parchment-scroll")?.scrollTo(0, 0);
   }
 
   if (state.phase === "lobby" || state.phase === "setup") {
@@ -484,7 +504,7 @@ function render(state) {
   }
 
   if (state.phase === "voting") {
-    setBodyTheme({ atHome: false, role: null, cover: false, hasHud: true });
+    setBodyTheme({ atHome: false, hasHud: true });
     $("menu-wrap").hidden = true;
     updateHudClock();
     renderVoting(state, isHost);
@@ -493,7 +513,7 @@ function render(state) {
   }
 
   if (state.phase === "results") {
-    setBodyTheme({ atHome: false, role: isHost ? null : state.role, cover: false, hasHud: false });
+    setBodyTheme({ atHome: false, hasHud: false });
     renderResults(state, isHost);
     if ($("results").hidden) show("results");
   }
@@ -712,20 +732,79 @@ function notesStorageKey() {
 function renderNight(state) {
   if (!state) return;
   const isHost = Boolean(state.is_host);
-  const isTraitor = !isHost && state.role === "traitor";
-  const isCover = !isHost && nightView === "cover";
+  const isOffer = !isHost && (state.role === "traitor_offer" || Boolean(state.traitor_offer));
+  const isTraitor = !isHost && !isOffer && state.role === "traitor";
+  const isCover = !isHost && !isOffer && nightView === "cover";
+
+  const container = $("night-body");
+
+  if (isOffer) {
+    $("menu-wrap").hidden = true;
+    setBodyTheme({
+      atHome: false,
+      traitorOffer: true,
+      cover: false,
+      hasHud: true,
+    });
+    updateHudClock();
+    container.replaceChildren();
+
+    const pill = document.createElement("span");
+    pill.className = "role-pill traitor";
+    pill.textContent = "🗡️ Proposta Segreta";
+
+    const title = document.createElement("h2");
+    title.textContent = "Vuoi essere un Traditore?";
+
+    const taskWord = state.tasks_per_traitor === 1 ? "1 task segreta" : `${state.tasks_per_traitor} task segrete`;
+    const desc = document.createElement("p");
+    desc.className = "small-note";
+    desc.textContent =
+      `Sei stato scelto per agire nell'ombra! Se accetti, riceverai ${taskWord} ` +
+      `da completare entro le ${state.vote_time} senza farti smascherare al voto.`;
+
+    const warn = document.createElement("p");
+    warn.className = "small-note";
+    warn.textContent =
+      "Le task verranno svelate solo se accetti. Se rifiuti, resterai un Leale e l'offerta passerà casualmente a un altro invitato.";
+
+    const actions = document.createElement("div");
+    actions.className = "offer-actions";
+
+    const acceptBtn = document.createElement("button");
+    acceptBtn.type = "button";
+    acceptBtn.textContent = "Accetta il ruolo";
+
+    const declineBtn = document.createElement("button");
+    declineBtn.type = "button";
+    declineBtn.className = "secondary";
+    declineBtn.textContent = "Rifiuta (resta Leale)";
+
+    acceptBtn.onclick = () => {
+      acceptBtn.disabled = true;
+      declineBtn.disabled = true;
+      send({ type: "respond_traitor_offer", accept: true });
+    };
+    declineBtn.onclick = () => {
+      acceptBtn.disabled = true;
+      declineBtn.disabled = true;
+      send({ type: "respond_traitor_offer", accept: false });
+    };
+
+    actions.append(acceptBtn, declineBtn);
+    container.append(pill, title, desc, warn, actions);
+    return;
+  }
 
   $("menu-wrap").hidden = false;
   setBodyTheme({
     atHome: false,
-    role: isHost ? null : state.role,
+    traitorOffer: false,
     cover: isCover,
     hasHud: true,
   });
   updateHudClock();
   buildMenuItems(state, isHost);
-
-  const container = $("night-body");
 
   if (nightView === "tasks" && isTraitor) {
     renderTraitorTasksView(container, state);
@@ -760,12 +839,16 @@ function renderNight(state) {
     title.textContent = "Gli altri Traditori";
 
     const allies = state.fellow_traitors || [];
+    const pendingCount = state.pending_traitors_count || 0;
     const sub = document.createElement("p");
     sub.className = "small-note";
-    sub.textContent =
-      allies.length > 1
-        ? "Ecco tutti i Traditori di questa serata:"
-        : "Sei l'unico Traditore in questa partita!";
+    if (allies.length > 1) {
+      sub.textContent = "Ecco i Traditori confermati di questa serata:";
+    } else if (pendingCount > 0) {
+      sub.textContent = "Sei il primo Traditore confermato:";
+    } else {
+      sub.textContent = "Sei l'unico Traditore in questa partita!";
+    }
 
     const ul = document.createElement("ul");
     ul.className = "allies-list";
@@ -773,6 +856,18 @@ function renderNight(state) {
       const li = document.createElement("li");
       li.textContent = `🗡️ ${a.name}${a.me ? " (tu)" : ""}`;
       ul.appendChild(li);
+    }
+
+    container.append(pill, title, sub, ul);
+
+    if (pendingCount > 0) {
+      const pend = document.createElement("p");
+      pend.className = "small-note";
+      pend.textContent =
+        pendingCount === 1
+          ? "⏳ 1 altro candidato sta ancora decidendo se accettare l'offerta…"
+          : `⏳ ${pendingCount} altri candidati stanno ancora decidendo se accettare l'offerta…`;
+      container.appendChild(pend);
     }
 
     const backBtn = document.createElement("button");
@@ -783,7 +878,7 @@ function renderNight(state) {
       nightView = "tasks";
       renderNight(latestState);
     };
-    container.append(pill, title, sub, ul, backBtn);
+    container.appendChild(backBtn);
     return;
   }
 
@@ -1044,11 +1139,12 @@ function renderTraitorTasksView(container, state) {
       const area = document.createElement("textarea");
       area.id = `report-${t.id}`;
       area.className = "task-report-input";
-      area.rows = 2;
-      area.maxLength = 280;
+      area.rows = 3;
+      area.maxLength = 2000;
       area.placeholder = "Racconta cosa hai fatto per completarla…";
 
       area.oninput = () => {
+        autoSizeReportTextarea(area);
         arrowBtn.classList.toggle("has-report", Boolean(area.value.trim()));
         scheduleReportSave(t.id, area.value, reportStatus);
       };
@@ -1073,7 +1169,10 @@ function renderTraitorTasksView(container, state) {
         arrowBtn.setAttribute("aria-expanded", String(willOpen));
         area.tabIndex = willOpen ? 0 : -1;
         if (willOpen) {
-          setTimeout(() => area.focus(), 50);
+          setTimeout(() => {
+            autoSizeReportTextarea(area);
+            area.focus();
+          }, 50);
         }
       };
 
@@ -1115,12 +1214,18 @@ function renderTraitorTasksView(container, state) {
       area.value = serverReport;
       reportDrafts.set(t.id, serverReport);
       reportStatus.textContent = serverReport ? "✓ Salvato" : "Da compilare";
+      if (isOpen) autoSizeReportTextarea(area);
     }
     arrowBtn.classList.toggle("has-report", Boolean((area.value || serverReport).trim()));
   }
 }
 
 /* === 4. Fase Votazioni (ogni invitato esprime N voti = numero Traditori) === */
+
+function autoSizeReportTextarea(area) {
+  area.style.height = "auto";
+  area.style.height = `${Math.min(area.scrollHeight, 160)}px`;
+}
 
 function renderVoting(state, isHost) {
   const nRequired = state.traitors_count;

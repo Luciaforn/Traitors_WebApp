@@ -23,7 +23,7 @@ CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ"
 CODE_LENGTH = 4
 MAX_NAME = 20
 MAX_TASK_CHARS = 140
-MAX_REPORT_CHARS = 280
+MAX_REPORT_CHARS = 2000
 MAX_TASKS_PER_PLAYER = 3
 MAX_TASKS_PER_TRAITOR = 10
 # Una festa di Capodanno dura tutta la sera: teniamo vive le stanze per 16 ore
@@ -39,8 +39,9 @@ class Player:
     ws: web.WebSocketResponse | None = None
     submitted_tasks: list[str] = field(default_factory=list)
     tasks_ready: bool = False
-    role: str = "loyal"  # "loyal" oppure "traitor"
-    assigned_tasks: list[dict] = field(default_factory=list)  # [{id, text, done}]
+    role: str = "loyal"  # "loyal" oppure "traitor" (diventa "traitor" solo dopo aver accettato)
+    traitor_offer: str = "none"  # "none" | "pending" | "accepted" | "declined"
+    assigned_tasks: list[dict] = field(default_factory=list)  # [{id, text, done, report}]
     votes: list[str] = field(default_factory=list)  # lista di pid votati
     voted: bool = False
 
@@ -52,6 +53,7 @@ class Player:
             "submitted_tasks": self.submitted_tasks,
             "tasks_ready": self.tasks_ready,
             "role": self.role,
+            "traitor_offer": self.traitor_offer,
             "assigned_tasks": self.assigned_tasks,
             "votes": self.votes,
             "voted": self.voted,
@@ -59,13 +61,16 @@ class Player:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Player":
+        role = d.get("role", "loyal")
+        default_offer = "accepted" if role == "traitor" else "none"
         return cls(
             token=d["token"],
             pid=d["pid"],
             name=d["name"],
             submitted_tasks=list(d.get("submitted_tasks", [])),
             tasks_ready=bool(d.get("tasks_ready", False)),
-            role=d.get("role", "loyal"),
+            role=role,
+            traitor_offer=str(d.get("traitor_offer", default_offer)),
             assigned_tasks=[
                 {
                     "id": str(t.get("id", "")),
@@ -316,17 +321,29 @@ def build_state_for(room: Room, me: Player | None = None, is_host: bool = False)
             state["my_tasks_ready"] = True
 
     elif room.phase in ("night", "voting"):
+        pending_count = sum(
+            1
+            for p in room.players.values()
+            if p.role == "loyal" and p.traitor_offer == "pending"
+        )
         if is_host:
             state["role"] = "host"
         elif me is not None:
-            state["role"] = me.role
-            if me.role == "traitor":
-                state["my_tasks"] = me.assigned_tasks
-                state["fellow_traitors"] = [
-                    {"pid": p.pid, "name": p.name, "me": p is me}
-                    for p in room.players.values()
-                    if p.role == "traitor"
-                ]
+            if room.phase == "night" and me.role == "loyal" and me.traitor_offer == "pending":
+                # Finché non accetta: non riceve né le task né i nomi degli altri traditori
+                state["role"] = "traitor_offer"
+                state["traitor_offer"] = True
+            else:
+                state["role"] = me.role
+                state["traitor_offer"] = False
+                if me.role == "traitor":
+                    state["my_tasks"] = me.assigned_tasks
+                    state["fellow_traitors"] = [
+                        {"pid": p.pid, "name": p.name, "me": p is me}
+                        for p in room.players.values()
+                        if p.role == "traitor"
+                    ]
+                    state["pending_traitors_count"] = pending_count
         if room.phase == "voting":
             state["voted_count"] = sum(1 for p in room.players.values() if p.voted)
             if me is not None:
@@ -370,12 +387,115 @@ def start_tasks_phase(room: Room) -> tuple[bool, str]:
         p.submitted_tasks = []
         p.tasks_ready = False
         p.role = "loyal"
+        p.traitor_offer = "none"
         p.assigned_tasks = []
         p.votes = []
         p.voted = False
     room.voting_deadline_ts = None
     room.phase = "tasks"
     return True, ""
+
+
+def assign_tasks_to_traitor(room: Room, tr: Player) -> None:
+    """Assegna le task segrete al Traditore solo dopo che ha accettato il ruolo."""
+    rng = secrets.SystemRandom()
+    k_tasks = min(max(1, room.tasks_per_traitor), MAX_TASKS_PER_TRAITOR)
+
+    pool: list[tuple[str, str]] = []
+    for p in room.players.values():
+        for t in p.submitted_tasks:
+            pool.append((p.token, t))
+    rng.shuffle(pool)
+
+    already_used_counts: dict[str, int] = {}
+    for p in room.players.values():
+        if p is not tr and p.role == "traitor":
+            for t in p.assigned_tasks:
+                key = str(t.get("text", "")).casefold()
+                if key:
+                    already_used_counts[key] = already_used_counts.get(key, 0) + 1
+
+    picked_texts: list[str] = []
+    picked_lower: set[str] = set()
+
+    # Priorità 1: task scritte da ALTRI giocatori, preferendo quelle non ancora assegnate ad altri traditori
+    other_entries = [(author_tok, txt) for author_tok, txt in pool if author_tok != tr.token]
+    other_entries.sort(key=lambda item: (already_used_counts.get(item[1].casefold(), 0), rng.random()))
+    for _, txt in other_entries:
+        if len(picked_texts) >= k_tasks:
+            break
+        if txt.casefold() not in picked_lower:
+            picked_texts.append(txt)
+            picked_lower.add(txt.casefold())
+
+    # Priorità 2: task dal calderone generale (se il gruppo è piccolissimo)
+    if len(picked_texts) < k_tasks:
+        all_entries = list(pool)
+        all_entries.sort(key=lambda item: (already_used_counts.get(item[1].casefold(), 0), rng.random()))
+        for _, txt in all_entries:
+            if len(picked_texts) >= k_tasks:
+                break
+            if txt.casefold() not in picked_lower:
+                picked_texts.append(txt)
+                picked_lower.add(txt.casefold())
+
+    # Priorità 3: pool locale di riserva
+    while len(picked_texts) < k_tasks:
+        extra = pick_fallback_task(picked_texts)
+        picked_texts.append(extra)
+        picked_lower.add(extra.casefold())
+
+    tr.assigned_tasks = [
+        {"id": f"t{i + 1}", "text": txt, "done": False, "report": ""}
+        for i, txt in enumerate(picked_texts)
+    ]
+
+
+def offer_traitor_to_random_candidate(room: Room, exclude_token: str | None = None) -> Player | None:
+    """Passa casualmente l'offerta da Traditore a un altro giocatore attualmente Leale."""
+    rng = secrets.SystemRandom()
+    eligible = [
+        p
+        for p in room.players.values()
+        if p.role == "loyal"
+        and p.traitor_offer != "pending"
+        and p.token != exclude_token
+    ]
+    if not eligible:
+        eligible = [
+            p
+            for p in room.players.values()
+            if p.role == "loyal" and p.traitor_offer != "pending"
+        ]
+    if not eligible:
+        return None
+
+    # Priorità a chi non ha ancora ricevuto l'offerta (preferendo chi è online)
+    fresh = [p for p in eligible if p.traitor_offer == "none"]
+    fresh_online = [p for p in fresh if p.ws is not None]
+    if fresh_online:
+        chosen = rng.choice(fresh_online)
+    elif fresh:
+        chosen = rng.choice(fresh)
+    else:
+        # Tutti gli altri leali hanno già rifiutato almeno una volta: rimette in sorteggio gli altri
+        for p in eligible:
+            p.traitor_offer = "none"
+        online_eligible = [p for p in eligible if p.ws is not None]
+        chosen = rng.choice(online_eligible or eligible)
+
+    chosen.traitor_offer = "pending"
+    chosen.assigned_tasks = []
+    return chosen
+
+
+def finalize_pending_traitors(room: Room) -> None:
+    """Se iniziano le votazioni mentre un'offerta è ancora in sospeso, finalizza l'assegnazione."""
+    for p in room.players.values():
+        if p.role == "loyal" and p.traitor_offer == "pending":
+            p.role = "traitor"
+            p.traitor_offer = "accepted"
+            assign_tasks_to_traitor(room, p)
 
 
 def start_night_phase(room: Room) -> tuple[bool, str]:
@@ -390,70 +510,16 @@ def start_night_phase(room: Room) -> tuple[bool, str]:
     rng = secrets.SystemRandom()
     num_traitors = min(max(1, room.traitors), len(players_list) - 1)
     room.traitors = num_traitors
-    k_tasks = min(max(1, room.tasks_per_traitor), MAX_TASKS_PER_TRAITOR)
 
-    chosen_traitors = set(p.token for p in rng.sample(players_list, num_traitors))
+    # I candidati estratti ricevono prima l'offerta (senza task finché non accettano);
+    # tutti gli altri entrano subito come Leali ma potranno ricevere l'offerta in caso di rifiuto.
+    chosen_candidates = set(p.token for p in rng.sample(players_list, num_traitors))
     for p in players_list:
-        p.role = "traitor" if p.token in chosen_traitors else "loyal"
+        p.role = "loyal"
+        p.traitor_offer = "pending" if p.token in chosen_candidates else "none"
         p.assigned_tasks = []
         p.votes = []
         p.voted = False
-
-    # Calderone di tutte le task proposte dai giocatori: (author_token, testo)
-    pool: list[tuple[str, str]] = []
-    for p in players_list:
-        for t in p.submitted_tasks:
-            pool.append((p.token, t))
-    rng.shuffle(pool)
-
-    # Traccia quante volte ogni entry del pool è stata assegnata per distribuirle senza doppioni
-    usage_counts = [0] * len(pool)
-
-    traitor_players = [p for p in players_list if p.role == "traitor"]
-    rng.shuffle(traitor_players)
-
-    for tr in traitor_players:
-        picked_texts: list[str] = []
-        picked_lower: set[str] = set()
-
-        # Priorità 1: task scritte da ALTRI giocatori, preferendo quelle non ancora assegnate ad altri traditori
-        other_indices = [
-            idx for idx, (author_tok, _) in enumerate(pool) if author_tok != tr.token
-        ]
-        other_indices.sort(key=lambda idx: (usage_counts[idx], rng.random()))
-        for idx in other_indices:
-            if len(picked_texts) >= k_tasks:
-                break
-            txt = pool[idx][1]
-            if txt.casefold() not in picked_lower:
-                picked_texts.append(txt)
-                picked_lower.add(txt.casefold())
-                usage_counts[idx] += 1
-
-        # Priorità 2 (solo se il gruppo è piccolissimo e le task altrui non bastano): task dal pool generale
-        if len(picked_texts) < k_tasks:
-            all_indices = list(range(len(pool)))
-            all_indices.sort(key=lambda idx: (usage_counts[idx], rng.random()))
-            for idx in all_indices:
-                if len(picked_texts) >= k_tasks:
-                    break
-                txt = pool[idx][1]
-                if txt.casefold() not in picked_lower:
-                    picked_texts.append(txt)
-                    picked_lower.add(txt.casefold())
-                    usage_counts[idx] += 1
-
-        # Priorità 3 (caso limite es. test in 2 giocatori con 1 task a testa ma host chiede 4 task):
-        # completa fino al numero richiesto dall'host pescando dal pool di riserva
-        while len(picked_texts) < k_tasks:
-            extra = pick_fallback_task(picked_texts)
-            picked_texts.append(extra)
-            picked_lower.add(extra.casefold())
-
-        tr.assigned_tasks = [
-            {"id": f"t{i + 1}", "text": txt, "done": False, "report": ""}
-            for i, txt in enumerate(picked_texts)
-        ]
 
     room.voting_deadline_ts = compute_next_occurrence_ts(room.vote_time)
     room.phase = "night"
@@ -564,6 +630,7 @@ def reset_room_to_lobby(room: Room) -> None:
         p.submitted_tasks = []
         p.tasks_ready = False
         p.role = "loyal"
+        p.traitor_offer = "none"
         p.assigned_tasks = []
         p.votes = []
         p.voted = False
@@ -602,6 +669,35 @@ def kick_player_from_room(room: Room, target_pid: str) -> tuple[bool, str]:
         if len(room.players) < 2:
             reset_room_to_lobby(room)
             return True, ""
+
+        if room.phase == "night":
+            accepted_tr = sum(1 for p in room.players.values() if p.role == "traitor")
+            pending_list = [
+                p for p in room.players.values() if p.role == "loyal" and p.traitor_offer == "pending"
+            ]
+            # Se l'espulso aveva un'offerta in sospeso e c'è spazio, passa l'offerta a un altro invitato
+            if target.role == "loyal" and target.traitor_offer == "pending":
+                if accepted_tr + len(pending_list) < min(room.traitors, len(room.players) - 1):
+                    new_cand = offer_traitor_to_random_candidate(room)
+                    if new_cand is not None:
+                        pending_list.append(new_cand)
+
+            # Garantisce che resti sempre almeno 1 Leale senza offerta pendente
+            while accepted_tr + len(pending_list) >= len(room.players) and pending_list:
+                cancelled = pending_list.pop()
+                cancelled.traitor_offer = "none"
+
+            total_slots = accepted_tr + len(pending_list)
+            if len(room.players) - total_slots <= 0:
+                reset_room_to_lobby(room)
+                return True, ""
+            if total_slots == 0:
+                room.traitors = 0
+                room.phase = "results"
+                return True, ""
+            room.traitors = total_slots
+            return True, ""
+
         actual_traitors = sum(1 for p in room.players.values() if p.role == "traitor")
         actual_loyals = len(room.players) - actual_traitors
         if actual_loyals == 0:
@@ -613,17 +709,16 @@ def kick_player_from_room(room: Room, target_pid: str) -> tuple[bool, str]:
             return True, ""
 
         room.traitors = actual_traitors
-        if room.phase == "voting":
-            for p in room.players.values():
-                if target.pid in p.votes:
-                    p.votes = [pid for pid in p.votes if pid != target.pid]
-                if p.voted:
-                    if len(p.votes) > room.traitors:
-                        p.votes = p.votes[:room.traitors]
-                    elif len(p.votes) < room.traitors:
-                        p.voted = False
-            if all(p.voted for p in room.players.values()):
-                room.phase = "results"
+        for p in room.players.values():
+            if target.pid in p.votes:
+                p.votes = [pid for pid in p.votes if pid != target.pid]
+            if p.voted:
+                if len(p.votes) > room.traitors:
+                    p.votes = p.votes[:room.traitors]
+                elif len(p.votes) < room.traitors:
+                    p.voted = False
+        if all(p.voted for p in room.players.values()):
+            room.phase = "results"
         return True, ""
 
     if room.phase == "results":
@@ -676,6 +771,7 @@ def handle_host_action(room: Room, data: dict) -> tuple[bool, str]:
         return start_night_phase(room)
 
     if kind == "start_voting_now" and room.phase == "night":
+        finalize_pending_traitors(room)
         room.phase = "voting"
         return True, ""
 
@@ -715,6 +811,23 @@ def handle_player_action(room: Room, player: Player, data: dict) -> tuple[bool, 
 
     if kind == "edit_tasks" and room.phase == "tasks":
         player.tasks_ready = False
+        return True, ""
+
+    if (
+        kind == "respond_traitor_offer"
+        and room.phase == "night"
+        and player.role == "loyal"
+        and player.traitor_offer == "pending"
+    ):
+        if bool(data.get("accept")):
+            player.role = "traitor"
+            player.traitor_offer = "accepted"
+            assign_tasks_to_traitor(room, player)
+        else:
+            player.role = "loyal"
+            player.traitor_offer = "declined"
+            player.assigned_tasks = []
+            offer_traitor_to_random_candidate(room, exclude_token=player.token)
         return True, ""
 
     if kind == "toggle_task" and room.phase == "night" and player.role == "traitor":
@@ -829,12 +942,13 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
             elif player is not None and room is not None:
                 if (
                     data.get("type") == "set_task_report"
-                    and room.phase == "night"
+                    and room.phase in ("night", "voting")
                     and player.role == "traitor"
                 ):
                     task_id = str(data.get("task_id") or "")
                     raw_report = str(data.get("report") or "")
-                    cleaned_report = " ".join(raw_report.split()).strip()[:MAX_REPORT_CHARS]
+                    lines = [" ".join(line.split()) for line in raw_report.splitlines()]
+                    cleaned_report = "\n".join(lines).strip()[:MAX_REPORT_CHARS]
                     for t in player.assigned_tasks:
                         if t.get("id") == task_id:
                             t["report"] = cleaned_report
@@ -885,6 +999,7 @@ async def background_ticker() -> None:
                 and room.voting_deadline_ts is not None
                 and now >= room.voting_deadline_ts
             ):
+                finalize_pending_traitors(room)
                 room.phase = "voting"
                 await broadcast(room)
 

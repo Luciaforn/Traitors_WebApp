@@ -22,7 +22,7 @@ body {
   color: var(--cream);
 }
 
-/* Sfondo fisso: cambia in base alla schermata e al ruolo (a meno che non sia attiva la modalità copertura) */
+/* Sfondo fisso: standard del villaggio per tutti i ruoli, sfondo traditore solo durante l'offerta iniziale */
 body::before {
   content: "";
   position: fixed;
@@ -32,16 +32,15 @@ body::before {
   transition: background-image .25s ease-in-out;
 }
 body.at-home::before { background-image: url("/static/img/home.jpg"); }
-body.role-traitor:not(.cover-mode)::before { background-image: url("/static/img/villano.jpg"); }
-body.role-loyal:not(.cover-mode)::before { background-image: url("/static/img/leale.jpg"); }
+body.traitor-offer-bg::before { background-image: url("/static/img/villano.jpg"); }
 
 main {
   position: relative;
   max-width: 25rem;
   margin: 0 auto;
-  padding: 4.5rem .5rem 2.5rem;
+  padding: 4.1rem .5rem 1.2rem;
 }
-body:not(.has-hud):not(.at-home) main { padding-top: 8vh; }
+body:not(.has-hud):not(.at-home) main { padding-top: 4vh; }
 
 /* Titolo solo per screen reader: nella home è già disegnato nell'illustrazione */
 h1 { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); }
@@ -139,11 +138,16 @@ p { margin: 0; }
   margin: .2rem .3rem;
 }
 
-/* Schermate sulla pergamena */
-section, form { display: flex; flex-direction: column; gap: .7rem; }
+/* Schermate sulla pergamena: i due rotoli restano fissi e il contenuto interno scorre verso il basso */
+#home { display: flex; flex-direction: column; gap: .7rem; }
 section:not(#home), form {
-  align-items: center;
-  padding: .45rem 13% .75rem;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 14rem;
+  max-height: calc(100vh - 4vh - 1.5rem);
+  max-height: calc(100dvh - 4vh - 1.5rem);
+  padding: 0 11.5%;
   text-align: center;
   font-family: Fondamento, Georgia, serif;
   font-size: 1.2rem;
@@ -153,7 +157,47 @@ section:not(#home), form {
   border: solid transparent;
   border-width: 4.3rem 0 3rem;
   border-image: url("/static/img/pergamena.png") 63 0 43 0 fill stretch;
+  overflow: hidden;
 }
+body.has-hud section:not(#home),
+body.has-hud form {
+  max-height: calc(100vh - 5.4rem);
+  max-height: calc(100dvh - 5.4rem);
+}
+
+.parchment-scroll {
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: .45rem 1.5% .85rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: .7rem;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(58, 34, 16, .42) transparent;
+}
+.parchment-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.parchment-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.parchment-scroll::-webkit-scrollbar-thumb {
+  background: rgba(58, 34, 16, .38);
+  border-radius: 999px;
+}
+.parchment-scroll > *,
+.subview > * {
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
 /* Modalità illustrazione a schermo libero per ammirare lo sfondo del ruolo */
 section.peek-bg {
   opacity: .12;
@@ -162,6 +206,7 @@ section.peek-bg {
 
 .subview {
   width: 100%;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -241,7 +286,7 @@ input:focus, textarea:focus {
 }
 
 /* Liste giocatori in Lobby */
-ul { align-self: stretch; list-style: none; margin: 0 0 .35rem; padding: 0; }
+ul { width: 100%; align-self: stretch; list-style: none; margin: 0 0 .35rem; padding: 0; }
 li {
   padding: .42rem .15rem;
   border-bottom: 1px solid #3a221035;
@@ -376,6 +421,17 @@ li {
 .role-pill.loyal { background: #3a221022; color: var(--ink); border: 1px solid #3a221060; }
 .role-pill.host-pill { background: #101b29eb; color: var(--gold); border: 1px solid #3a221080; }
 
+.offer-actions {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: .55rem;
+  margin-top: .3rem;
+}
+.offer-actions button {
+  width: 100%;
+}
+
 .task-checklist {
   width: 100%;
   display: flex;
@@ -420,6 +476,11 @@ li {
   outline: 2px solid var(--ink);
   outline-offset: 3px;
   border-radius: .25rem;
+}
+.task-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .task-check-item.done {
   background: rgba(31, 84, 37, .14);
@@ -471,7 +532,10 @@ li {
   transform: rotate(180deg);
 }
 .drawer-wrap {
+  width: 100%;
+  min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: 0fr;
   opacity: 0;
   pointer-events: none;
@@ -483,6 +547,8 @@ li {
   pointer-events: auto;
 }
 .drawer-inner {
+  width: 100%;
+  min-width: 0;
   overflow: hidden;
   min-height: 0;
 }
@@ -514,6 +580,9 @@ li {
 }
 .task-report-input {
   font-size: .96rem;
+  min-height: 4.2rem;
+  max-height: 10rem;
+  overflow-y: auto;
   background: rgba(255, 255, 255, .42);
   border-color: rgba(31, 84, 37, .45);
 }
@@ -581,14 +650,19 @@ li {
 /* Risultati Finali */
 .results-block {
   width: 100%;
+  min-width: 0;
   text-align: left;
 }
 .traitors-cards {
+  width: 100%;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: .55rem;
 }
 .traitor-card {
+  width: 100%;
+  min-width: 0;
   padding: .55rem .65rem;
   border-radius: .45rem;
   background: rgba(255, 255, 255, .24);
@@ -618,6 +692,8 @@ li {
 .outcome-tag.lose { background: var(--wax); color: var(--cream); }
 
 .traitor-task-done-block {
+  width: 100%;
+  min-width: 0;
   border-top: 1px solid #3a221024;
   display: flex;
   flex-direction: column;
@@ -631,7 +707,7 @@ li {
   border-radius: 0;
   color: var(--ink);
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: .45rem;
   text-align: left;
@@ -651,23 +727,31 @@ li {
   justify-content: center;
 }
 .traitor-task-mini {
+  flex: 1;
+  min-width: 0;
   font-size: .95rem;
   display: flex;
   gap: .38rem;
   align-items: flex-start;
   font-weight: 700;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .traitor-task-mini .done-icon {
   color: var(--moss);
   flex-shrink: 0;
 }
 .traitor-task-report {
-  padding: .1rem 0 .35rem 1.15rem;
+  width: 100%;
+  min-width: 0;
+  padding: .1rem 0 .38rem 1.15rem;
   font-size: .92rem;
-  line-height: 1.25;
+  line-height: 1.3;
   font-style: italic;
   color: #3a2210e0;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .traitor-task-report.empty {
   opacity: .62;
