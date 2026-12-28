@@ -31,6 +31,9 @@ const openReportDrawers = new Set(); // task_id con tendina report aperta (Tradi
 const openRecapDrawers = new Set(); // "pid_taskId" con tendina report aperta (Risultati)
 const reportDrafts = new Map(); // task_id -> testo corrente
 const reportTimers = new Map(); // task_id -> timeout id
+let loyalReportDraft = "";
+let loyalReportTimer = null;
+let lastLoyalMissionId = null;
 
 function flushPendingReports() {
   for (const [taskId, timerId] of reportTimers.entries()) {
@@ -40,6 +43,21 @@ function flushPendingReports() {
       send({ type: "set_task_report", task_id: taskId, report: reportDrafts.get(taskId) });
     }
   }
+  if (loyalReportTimer !== null) {
+    clearTimeout(loyalReportTimer);
+    loyalReportTimer = null;
+    send({ type: "set_loyal_mission_report", report: loyalReportDraft });
+  }
+}
+
+function scheduleLoyalReportSave(text, statusEl) {
+  loyalReportDraft = text;
+  if (statusEl) statusEl.textContent = "Salvataggio…";
+  if (loyalReportTimer !== null) clearTimeout(loyalReportTimer);
+  loyalReportTimer = setTimeout(() => {
+    loyalReportTimer = null;
+    send({ type: "set_loyal_mission_report", report: text });
+  }, 250);
 }
 
 function scheduleReportSave(taskId, text, statusEl) {
@@ -163,6 +181,10 @@ function goHome(message = "", wipeBackup = false) {
   for (const timerId of reportTimers.values()) clearTimeout(timerId);
   reportTimers.clear();
   reportDrafts.clear();
+  if (loyalReportTimer !== null) clearTimeout(loyalReportTimer);
+  loyalReportTimer = null;
+  loyalReportDraft = "";
+  lastLoyalMissionId = null;
   openReportDrawers.clear();
   openRecapDrawers.clear();
   clearTimeout(retryTimer);
@@ -258,6 +280,17 @@ function connect(name) {
           arrowBtn.classList.toggle("has-report", Boolean(msg.report));
         }
       }
+    } else if (msg.type === "loyal_report_saved") {
+      if (latestState?.loyal_mission && latestState.loyal_mission.id === msg.mission_id) {
+        latestState.loyal_mission.report = msg.report;
+      }
+      if (loyalReportTimer === null) {
+        loyalReportDraft = msg.report;
+        const statusEl = document.querySelector("[data-loyal-report-status]");
+        if (statusEl) {
+          statusEl.textContent = msg.report ? "✓ Salvato" : "Opzionale / da compilare";
+        }
+      }
     } else if (msg.type === "action_error") {
       $("message").textContent = msg.message;
     } else if (msg.type === "error") {
@@ -300,10 +333,27 @@ function formatCountdown(deadlineTs) {
   return `⏳ Voto ${hhmm} (-${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")})`;
 }
 
+function formatDurationMMSS(deadlineTs) {
+  if (!deadlineTs) return "00:00";
+  const nowServer = Date.now() / 1000 + clockSkewSec;
+  const diff = Math.max(0, Math.floor(deadlineTs - nowServer));
+  const mins = Math.floor(diff / 60);
+  const secs = diff % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
 function updateHudClock() {
   if (!latestState) return;
   if (latestState.phase === "night") {
     $("hud-timer").textContent = formatCountdown(latestState.voting_deadline_ts);
+    const lmTimer = document.querySelector("[data-loyal-mission-timer]");
+    if (lmTimer && latestState.loyal_mission?.expires_at) {
+      lmTimer.textContent = `⏳ Tempo rimasto: ${formatDurationMMSS(latestState.loyal_mission.expires_at)}`;
+    }
+    const hostLmTimer = document.querySelector("[data-host-loyal-timer]");
+    if (hostLmTimer && latestState.loyal_mission_expires_at) {
+      hostLmTimer.textContent = `⚡ Prossima estrazione Leale tra ${formatDurationMMSS(latestState.loyal_mission_expires_at)}`;
+    }
   } else if (latestState.phase === "voting") {
     $("hud-timer").textContent = `🔔 Votazioni (${latestState.voted_count || 0}/${latestState.players.length})`;
   }
@@ -369,12 +419,17 @@ function buildMenuItems(state, isHost) {
   const isCover = nightView === "cover";
 
   // Etichetta del bottone menu: in modalità copertura non rivela contatori task!
+  const hasLoyalMission = !isTraitor && Boolean(state.loyal_mission);
   if (isCover) {
     $("menu-label").textContent = "Menu";
   } else if (isTraitor) {
     const tasks = state.my_tasks || [];
     const done = tasks.filter((t) => t.done).length;
     $("menu-label").textContent = `Menu (${done}/${tasks.length})`;
+  } else if (hasLoyalMission) {
+    $("menu-label").textContent = state.loyal_mission.done ? "Menu (⚡ 2x)" : "Menu (⚡ 1h)";
+  } else if (state.my_double_vote) {
+    $("menu-label").textContent = "Menu (⚡ 2x)";
   } else {
     $("menu-label").textContent = "Menu Partita";
   }
@@ -389,6 +444,13 @@ function buildMenuItems(state, isHost) {
     items.push({ id: "role", label: "🎭 Il mio Ruolo" });
     items.push({ id: "guests", label: "👥 Invitati", badge: `${state.players.length}` });
   } else {
+    if (hasLoyalMission) {
+      items.push({
+        id: "loyal_mission",
+        label: "⚡ Missione Oraria",
+        badge: state.loyal_mission.done ? "✓ 2x" : "1h",
+      });
+    }
     items.push({ id: "role", label: "🏮 Il mio Ruolo" });
     items.push({ id: "notes", label: "📓 Taccuino Sospetti" });
     items.push({ id: "guests", label: "👥 Invitati", badge: `${state.players.length}` });
@@ -811,6 +873,15 @@ function renderNight(state) {
     return;
   }
 
+  if (nightView === "loyal_mission" && !isTraitor && !isHost) {
+    if (state.loyal_mission) {
+      renderLoyalMissionView(container, state);
+      return;
+    }
+    // Se l'ora è scaduta mentre guardava la missione, torna alla schermata Ruolo
+    nightView = "role";
+  }
+
   container.replaceChildren();
 
   if (isCover) {
@@ -976,6 +1047,12 @@ function renderNight(state) {
     voteNow.textContent = "Apri le Votazioni Ora";
     voteNow.onclick = () => send({ type: "start_voting_now" });
 
+    const rotateLoyalBtn = document.createElement("button");
+    rotateLoyalBtn.type = "button";
+    rotateLoyalBtn.className = "secondary";
+    rotateLoyalBtn.textContent = "🔄 Estrai nuovo Leale (Missione 1h)";
+    rotateLoyalBtn.onclick = () => send({ type: "rotate_loyal_mission" });
+
     const guestsBtn = document.createElement("button");
     guestsBtn.type = "button";
     guestsBtn.className = "secondary";
@@ -985,8 +1062,15 @@ function renderNight(state) {
       renderNight(latestState);
     };
 
-    box.append(row, voteNow, guestsBtn);
-    container.append(pill, title, summary, sub, box);
+    const hostLoyalStatus = document.createElement("p");
+    hostLoyalStatus.className = "small-note";
+    hostLoyalStatus.dataset.hostLoyalTimer = "1";
+    if (state.loyal_mission_expires_at) {
+      hostLoyalStatus.textContent = `⚡ Prossima estrazione Leale tra ${formatDurationMMSS(state.loyal_mission_expires_at)}`;
+    }
+
+    box.append(row, voteNow, rotateLoyalBtn, guestsBtn);
+    container.append(pill, title, summary, hostLoyalStatus, sub, box);
     return;
   }
 
@@ -1035,7 +1119,181 @@ function renderNight(state) {
     renderNight(latestState);
   };
 
-  container.append(pill, title, desc, actionBtn, coverBtn);
+  container.append(pill, title, desc);
+
+  if (!isTraitor && state.loyal_mission) {
+    const lmBox = document.createElement("div");
+    lmBox.className = "loyal-mission-banner";
+
+    const lmHead = document.createElement("strong");
+    lmHead.textContent = state.loyal_mission.done
+      ? "⚡ Missione Oraria completata! (Voto 2x attivo)"
+      : "⚡ Sei stato selezionato per la Missione Oraria!";
+
+    const lmTimer = document.createElement("span");
+    lmTimer.className = "loyal-mission-timer";
+    lmTimer.dataset.loyalMissionTimer = "1";
+    lmTimer.textContent = `⏳ Tempo rimasto: ${formatDurationMMSS(state.loyal_mission.expires_at)}`;
+
+    const lmBtn = document.createElement("button");
+    lmBtn.type = "button";
+    lmBtn.textContent = state.loyal_mission.done
+      ? "Vedi / Modifica Report Missione"
+      : "Apri la tua Task Oraria (Voto 2x)";
+    lmBtn.onclick = () => {
+      nightView = "loyal_mission";
+      renderNight(latestState);
+    };
+
+    lmBox.append(lmHead, lmTimer, lmBtn);
+    container.append(lmBox);
+  } else if (!isTraitor && state.my_double_vote) {
+    const dv = document.createElement("p");
+    dv.className = "double-vote-banner";
+    dv.textContent = "⚡ Voto Doppio sbloccato! Alle votazioni finali le tue scelte varranno 2 punti.";
+    container.append(dv);
+  }
+
+  container.append(actionBtn, coverBtn);
+}
+
+function renderLoyalMissionView(container, state) {
+  const lm = state.loyal_mission;
+  if (!lm) return;
+
+  if (lm.id !== lastLoyalMissionId) {
+    lastLoyalMissionId = lm.id;
+    loyalReportDraft = lm.report || "";
+    if (loyalReportTimer !== null) {
+      clearTimeout(loyalReportTimer);
+      loyalReportTimer = null;
+    }
+  }
+
+  let root = container.querySelector("[data-loyal-mission-root]");
+  if (!root || root.dataset.missionId !== lm.id) {
+    container.replaceChildren();
+    root = document.createElement("div");
+    root.className = "subview";
+    root.dataset.loyalMissionRoot = "1";
+    root.dataset.missionId = lm.id;
+
+    const pill = document.createElement("span");
+    pill.className = "role-pill loyal";
+    pill.textContent = "⚡ Missione Oraria Leale";
+
+    const title = document.createElement("h2");
+    title.textContent = "Guadagna il Voto Doppio (2x)";
+
+    const timerBadge = document.createElement("span");
+    timerBadge.className = "loyal-mission-timer";
+    timerBadge.dataset.loyalMissionTimer = "1";
+
+    const info = document.createElement("p");
+    info.className = "small-note";
+    info.textContent =
+      "Completa e riporta questa task entro 1 ora: il tuo voto finale varrà DOPPIO (2 punti)! Scaduto il tempo non potrai più completarla.";
+
+    const item = document.createElement("div");
+    item.className = "task-check-item";
+    item.dataset.loyalItem = "1";
+
+    const topRow = document.createElement("div");
+    topRow.className = "task-row-top";
+
+    const headerBtn = document.createElement("button");
+    headerBtn.type = "button";
+    headerBtn.className = "task-check-header";
+    const box = document.createElement("span");
+    box.className = "check-box";
+    const txt = document.createElement("span");
+    txt.className = "task-text";
+    headerBtn.append(box, txt);
+    topRow.append(headerBtn);
+
+    const reportBox = document.createElement("div");
+    reportBox.className = "task-report-box";
+
+    const reportHead = document.createElement("div");
+    reportHead.className = "task-report-head";
+    const reportLabel = document.createElement("label");
+    reportLabel.htmlFor = "loyal-mission-report";
+    reportLabel.textContent = "📝 Report (entro 1 ora)";
+    const reportStatus = document.createElement("span");
+    reportStatus.className = "task-report-status";
+    reportStatus.dataset.loyalReportStatus = "1";
+    reportHead.append(reportLabel, reportStatus);
+
+    const area = document.createElement("textarea");
+    area.id = "loyal-mission-report";
+    area.className = "task-report-input";
+    area.rows = 3;
+    area.maxLength = 2000;
+    area.placeholder = "Racconta brevemente come hai portato a termine la task…";
+
+    area.oninput = () => {
+      autoSizeReportTextarea(area);
+      scheduleLoyalReportSave(area.value, reportStatus);
+    };
+    area.onblur = () => {
+      if (loyalReportTimer !== null) {
+        clearTimeout(loyalReportTimer);
+        loyalReportTimer = null;
+        send({ type: "set_loyal_mission_report", report: area.value });
+      }
+    };
+
+    reportBox.append(reportHead, area);
+    item.append(topRow, reportBox);
+
+    const statusBanner = document.createElement("p");
+    statusBanner.className = "double-vote-banner";
+    statusBanner.dataset.loyalDoneBanner = "1";
+    statusBanner.hidden = true;
+    statusBanner.textContent = "🏆 Task completata in tempo! Alle votazioni finali il tuo voto varrà 2x!";
+
+    const backBtn = document.createElement("button");
+    backBtn.type = "button";
+    backBtn.className = "secondary";
+    backBtn.textContent = "Torna al mio Ruolo";
+    backBtn.onclick = () => {
+      flushPendingReports();
+      nightView = "role";
+      renderNight(latestState);
+    };
+
+    root.append(pill, title, timerBadge, info, item, statusBanner, backBtn);
+    container.appendChild(root);
+  }
+
+  const timerBadge = root.querySelector("[data-loyal-mission-timer]");
+  timerBadge.textContent = `⏳ Tempo rimasto: ${formatDurationMMSS(lm.expires_at)}`;
+
+  const item = root.querySelector("[data-loyal-item]");
+  const headerBtn = item.querySelector(".task-check-header");
+  const box = item.querySelector(".check-box");
+  const txt = item.querySelector(".task-text");
+  const area = item.querySelector(".task-report-input");
+  const reportStatus = root.querySelector("[data-loyal-report-status]");
+  const doneBanner = root.querySelector("[data-loyal-done-banner]");
+
+  item.classList.toggle("done", Boolean(lm.done));
+  box.textContent = lm.done ? "✓" : "";
+  txt.textContent = lm.text;
+  doneBanner.hidden = !lm.done;
+
+  headerBtn.onclick = () => {
+    flushPendingReports();
+    send({ type: "toggle_loyal_mission" });
+  };
+
+  const serverReport = lm.report || "";
+  if (document.activeElement !== area && loyalReportTimer === null) {
+    area.value = serverReport;
+    loyalReportDraft = serverReport;
+    reportStatus.textContent = serverReport ? "✓ Salvato" : "Da compilare";
+    autoSizeReportTextarea(area);
+  }
 }
 
 function renderTraitorTasksView(container, state) {
@@ -1235,6 +1493,14 @@ function renderVoting(state, isHost) {
   $("voting-done").hidden = !showWaiting;
 
   if (!showWaiting) {
+    const dvBadge = $("voting-double-badge");
+    if (state.my_double_vote) {
+      dvBadge.textContent = "⚡ Voto Doppio (2x) attivo! Ogni tua scelta vale 2 punti.";
+      dvBadge.hidden = false;
+    } else {
+      dvBadge.hidden = true;
+    }
+
     const parola = nRequired === 1 ? "1 sospettato" : `${nRequired} sospettati diversi`;
     $("voting-instruction").textContent = `Ci sono ${nRequired} Traditori in partita: vota ${parola}.`;
 
@@ -1445,8 +1711,43 @@ function renderResults(state, isHost) {
     })
   );
 
+  const bonuses = res.loyal_bonuses || [];
+  const bonusesBlock = $("loyal-bonuses-block");
+  bonusesBlock.hidden = bonuses.length === 0;
+  if (bonuses.length > 0) {
+    $("loyal-bonuses-list").replaceChildren(
+      ...bonuses.map((lb) => {
+        const card = document.createElement("div");
+        card.className = "traitor-card winner";
+        const head = document.createElement("div");
+        head.className = "traitor-card-head";
+        const nameEl = document.createElement("span");
+        nameEl.textContent = `🏮 ${lb.name}`;
+        const tag = document.createElement("span");
+        tag.className = "outcome-tag win";
+        tag.textContent = "⚡ VOTO 2x";
+        head.append(nameEl, tag);
+        card.appendChild(head);
+
+        for (const m of lb.missions || []) {
+          const row = document.createElement("div");
+          row.className = "traitor-task-mini";
+          row.textContent = `✓ ${m.text}`;
+          card.appendChild(row);
+          if ((m.report || "").trim()) {
+            const rep = document.createElement("p");
+            rep.className = "traitor-task-report";
+            rep.textContent = `📝 «${m.report.trim()}»`;
+            card.appendChild(rep);
+          }
+        }
+        return card;
+      })
+    );
+  }
+
   $("leaderboard-title").textContent =
-    `Classifica Voti (Smascherati i top ${res.traitors_count})`;
+    `Classifica Punti Voto (Smascherati i top ${res.traitors_count})`;
 
   $("results-leaderboard").replaceChildren(
     ...res.leaderboard.map((entry) => {
@@ -1454,12 +1755,18 @@ function renderResults(state, isHost) {
       const left = document.createElement("span");
       const roleIcon = entry.role === "traitor" ? "🗡️ " : "🏮 ";
       left.textContent = `${roleIcon}${entry.name}`;
+      if (entry.double_vote) {
+        const b = document.createElement("span");
+        b.className = "double-badge";
+        b.textContent = "⚡ 2x";
+        left.appendChild(b);
+      }
 
       const rightWrap = document.createElement("span");
       rightWrap.className = "player-row-actions";
 
       const right = document.createElement("span");
-      const vLabel = `${entry.votes} ${entry.votes === 1 ? "voto" : "voti"}`;
+      const vLabel = `${entry.votes} ${entry.votes === 1 ? "pt" : "pt"}`;
       if (entry.unmasked) {
         right.className = "unmasked-mark";
         right.textContent = `${vLabel} · Più votato`;

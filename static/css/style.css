@@ -615,6 +615,53 @@ li {
   min-height: 5.2rem;
 }
 
+/* Missione Oraria dei Leali (Voto Doppio 2x) */
+.double-vote-banner {
+  width: 100%;
+  padding: .45rem .65rem;
+  border-radius: .45rem;
+  background: rgba(31, 84, 37, .16);
+  border: 1.5px solid var(--moss);
+  color: var(--moss);
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .88rem;
+  font-weight: 700;
+}
+.loyal-mission-banner {
+  width: 100%;
+  padding: .55rem .7rem;
+  border-radius: .5rem;
+  background: rgba(122, 31, 22, .12);
+  border: 1.5px solid var(--wax);
+  display: flex;
+  flex-direction: column;
+  gap: .28rem;
+  font-size: .96rem;
+}
+.loyal-mission-timer {
+  display: inline-block;
+  padding: .2rem .65rem;
+  border-radius: 999px;
+  background: rgba(122, 31, 22, .14);
+  border: 1px solid rgba(122, 31, 22, .45);
+  color: var(--wax);
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .88rem;
+  font-weight: 700;
+}
+.double-badge {
+  display: inline-block;
+  margin-left: .3rem;
+  padding: .05rem .38rem;
+  border-radius: 999px;
+  background: var(--moss);
+  color: var(--cream);
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .72rem;
+  font-weight: 700;
+  vertical-align: middle;
+}
+
 /* Scheda di Votazione (01:00) */
 .ballot-list {
   width: 100%;

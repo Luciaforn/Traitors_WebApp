@@ -7,7 +7,7 @@
   <link rel="icon" href="data:,">
   <link rel="preload" as="image" href="/static/img/villaggio.jpg">
   <link rel="preload" as="image" href="/static/img/pergamena.png">
-  <link rel="stylesheet" href="/static/css/style.css?v=10">
+  <link rel="stylesheet" href="/static/css/style.css?v=11">
 </head>
 <body class="at-home">
   <!-- Bagliori sopra le stelle dell'immagine: left/top sono percentuali dell'immagine -->
@@ -199,6 +199,7 @@
       <div class="parchment-scroll">
         <div id="voting-ballot" class="subview">
           <h2>La Tavola Rotonda</h2>
+          <p id="voting-double-badge" class="double-vote-banner" hidden></p>
           <p id="voting-instruction" class="small-note"></p>
           <p id="voting-counter" class="progress-badge"></p>
           <ul id="suspects-list" class="ballot-list"></ul>
@@ -228,6 +229,11 @@
           <div id="traitors-reveal" class="traitors-cards"></div>
         </div>
 
+        <div id="loyal-bonuses-block" class="results-block" hidden>
+          <h3>⚡ Leali con Voto Doppio (2x)</h3>
+          <div id="loyal-bonuses-list" class="traitors-cards"></div>
+        </div>
+
         <div class="results-block">
           <h3 id="leaderboard-title">Classifica Voti</h3>
           <ul id="results-leaderboard" class="leaderboard-list"></ul>
@@ -240,6 +246,6 @@
 
     <p id="message" role="alert"></p>
   </main>
-  <script src="/static/js/app.js?v=10"></script>
+  <script src="/static/js/app.js?v=11"></script>
 </body>
 </html>
