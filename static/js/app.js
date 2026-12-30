@@ -8,6 +8,7 @@ const SCREENS = [
   "waiting",
   "tasks-phase",
   "night",
+  "killing",
   "voting",
   "results",
 ];
@@ -21,12 +22,14 @@ let clockTimer = null;
 
 let latestState = null;
 let clockSkewSec = 0; // differenza server_now - client_now
-let nightView = "default"; // "offer" | "tasks" | "allies" | "role" | "notes" | "guests" | "cover" | "host"
+let nightView = "default"; // "offer" | "tasks" | "kill" | "allies" | "role" | "loyal_mission" | "notes" | "guests" | "cover" | "host"
 let lastPhase = null;
 let lastRole = null;
 let selectedVotes = new Set();
 let pendingKickPid = null;
 let pendingKickTimer = null;
+let pendingEndGame = false;
+let pendingEndGameTimer = null;
 const openReportDrawers = new Set(); // task_id con tendina report aperta (Traditore)
 const openRecapDrawers = new Set(); // "pid_taskId" con tendina report aperta (Risultati)
 const reportDrafts = new Map(); // task_id -> testo corrente
@@ -178,6 +181,8 @@ function goHome(message = "", wipeBackup = false) {
   lastRole = null;
   pendingKickPid = null;
   clearTimeout(pendingKickTimer);
+  pendingEndGame = false;
+  clearTimeout(pendingEndGameTimer);
   for (const timerId of reportTimers.values()) clearTimeout(timerId);
   reportTimers.clear();
   reportDrafts.clear();
@@ -308,6 +313,8 @@ function connect(name) {
       goHome("Sei stato espulso dalla stanza dall'host.", true);
     } else if (event.code === 4002) {
       goHome("L'host ha chiuso la stanza.", true);
+    } else if (event.code === 4003) {
+      goHome("L'host ha terminato la partita.", true);
     } else if (session?.joined) {
       $("message").textContent = "Connessione persa, riconnessione in corso…";
       retryTimer = setTimeout(() => connect(session?.name), 2000);
@@ -342,9 +349,22 @@ function formatDurationMMSS(deadlineTs) {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+function formatMinutesLabel(mins) {
+  const m = Number(mins) || 60;
+  if (m === 60) return "1 ora";
+  if (m === 30) return "30 min";
+  return `${m} min`;
+}
+
 function updateHudClock() {
   if (!latestState) return;
-  if (latestState.phase === "night") {
+  if (latestState.phase === "lobby") {
+    $("hud-timer").textContent = `🖥️ Stanza ${latestState.code} · Lobby`;
+  } else if (latestState.phase === "setup") {
+    $("hud-timer").textContent = `⚙️ Stanza ${latestState.code} · Setup`;
+  } else if (latestState.phase === "tasks") {
+    $("hud-timer").textContent = `📝 Task (${latestState.ready_count || 0}/${latestState.players.length} pronti)`;
+  } else if (latestState.phase === "night") {
     $("hud-timer").textContent = formatCountdown(latestState.voting_deadline_ts);
     const lmTimer = document.querySelector("[data-loyal-mission-timer]");
     if (lmTimer && latestState.loyal_mission?.expires_at) {
@@ -352,14 +372,22 @@ function updateHudClock() {
     }
     const hostLmTimer = document.querySelector("[data-host-loyal-timer]");
     if (hostLmTimer && latestState.loyal_mission_expires_at) {
-      hostLmTimer.textContent = `⚡ Prossima estrazione Leale tra ${formatDurationMMSS(latestState.loyal_mission_expires_at)}`;
+      const freq = formatMinutesLabel(latestState.loyal_mission_minutes);
+      hostLmTimer.textContent = `⚡🛡️ Prossima task Leale (${freq}) tra ${formatDurationMMSS(latestState.loyal_mission_expires_at)}`;
     }
+  } else if (latestState.phase === "killing") {
+    $("hud-timer").textContent = `💀 Fase Kill (-${formatDurationMMSS(latestState.killing_deadline_ts)})`;
   } else if (latestState.phase === "voting") {
-    $("hud-timer").textContent = `🔔 Votazioni (${latestState.voted_count || 0}/${latestState.players.length})`;
+    const aliveTotal = latestState.alive_voters_count ?? latestState.players.length;
+    $("hud-timer").textContent = `🔔 Votazioni (${latestState.voted_count || 0}/${aliveTotal})`;
+  } else if (latestState.phase === "results") {
+    $("hud-timer").textContent = `🏆 Risultati · Stanza ${latestState.code}`;
   }
 }
 
 function closeDropdown() {
+  pendingEndGame = false;
+  clearTimeout(pendingEndGameTimer);
   $("menu-dropdown").hidden = true;
   $("menu-toggle").setAttribute("aria-expanded", "false");
 }
@@ -388,14 +416,52 @@ function buildMenuItems(state, isHost) {
 
   if (isHost) {
     $("menu-label").textContent = "Menu Host";
-    const hostItems = [
-      { id: "host", label: "⚙️ Controlli Host" },
-      { id: "guests", label: "👥 Invitati", badge: `${state.players.length}` },
-    ];
+    const hostItems = [];
+    if (state.phase === "lobby" || state.phase === "setup") {
+      hostItems.push({
+        label: "👥 Lobby Invitati",
+        badge: `${state.players.length}`,
+        active: state.phase === "lobby",
+        action: () => {
+          if (state.phase === "setup") send({ type: "close_setup" });
+        },
+      });
+      hostItems.push({
+        label: "⚙️ Setup Partita",
+        active: state.phase === "setup",
+        action: () => {
+          if (state.phase === "lobby") send({ type: "open_setup" });
+        },
+      });
+    } else if (state.phase === "night") {
+      hostItems.push({
+        label: "⚙️ Controlli Host",
+        active: nightView === "host",
+        action: () => {
+          nightView = "host";
+          renderNight(latestState);
+        },
+      });
+      hostItems.push({
+        label: "👥 Invitati",
+        badge: `${state.players.length}`,
+        active: nightView === "guests",
+        action: () => {
+          nightView = "guests";
+          renderNight(latestState);
+        },
+      });
+    } else if (state.phase === "results") {
+      hostItems.push({
+        label: "🔄 Nuova partita nella stanza",
+        action: () => send({ type: "play_again" }),
+      });
+    }
+
     for (const item of hostItems) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "menu-item" + (nightView === item.id ? " active" : "");
+      btn.className = "menu-item" + (item.active ? " active" : "");
       const span = document.createElement("span");
       span.textContent = item.label;
       btn.appendChild(span);
@@ -406,12 +472,43 @@ function buildMenuItems(state, isHost) {
         btn.appendChild(b);
       }
       btn.onclick = () => {
-        nightView = item.id;
         closeDropdown();
-        renderNight(latestState);
+        item.action();
       };
       dd.appendChild(btn);
     }
+
+    if (hostItems.length > 0) {
+      const div = document.createElement("div");
+      div.className = "menu-divider";
+      dd.appendChild(div);
+    }
+
+    const endBtn = document.createElement("button");
+    endBtn.type = "button";
+    endBtn.className = "menu-item danger" + (pendingEndGame ? " armed" : "");
+    const endSpan = document.createElement("span");
+    endSpan.textContent = pendingEndGame ? "⚠️ Conferma Termina Partita" : "🛑 Termina partita";
+    endBtn.appendChild(endSpan);
+    endBtn.onclick = (e) => {
+      e.stopPropagation();
+      if (pendingEndGame) {
+        clearTimeout(pendingEndGameTimer);
+        pendingEndGame = false;
+        send({ type: "end_game" });
+        closeDropdown();
+        goHome("Partita terminata.", true);
+        return;
+      }
+      pendingEndGame = true;
+      clearTimeout(pendingEndGameTimer);
+      pendingEndGameTimer = setTimeout(() => {
+        pendingEndGame = false;
+        if (latestState) buildMenuItems(latestState, true);
+      }, 4000);
+      buildMenuItems(state, true);
+    };
+    dd.appendChild(endBtn);
     return;
   }
 
@@ -425,9 +522,20 @@ function buildMenuItems(state, isHost) {
   } else if (isTraitor) {
     const tasks = state.my_tasks || [];
     const done = tasks.filter((t) => t.done).length;
-    $("menu-label").textContent = `Menu (${done}/${tasks.length})`;
+    $("menu-label").textContent = state.can_kill
+      ? `Menu (${done}/${tasks.length} · 💀)`
+      : `Menu (${done}/${tasks.length})`;
   } else if (hasLoyalMission) {
-    $("menu-label").textContent = state.loyal_mission.done ? "Menu (⚡ 2x)" : "Menu (⚡ 1h)";
+    const isShield = state.loyal_mission.reward === "shield";
+    if (state.loyal_mission.done) {
+      $("menu-label").textContent = isShield ? "Menu (🛡️ Scudo)" : "Menu (⚡ 2x)";
+    } else {
+      $("menu-label").textContent = isShield ? "Menu (🛡️ Task)" : "Menu (⚡ Task)";
+    }
+  } else if (state.my_double_vote && state.my_has_shield) {
+    $("menu-label").textContent = "Menu (⚡2x · 🛡️)";
+  } else if (state.my_has_shield) {
+    $("menu-label").textContent = "Menu (🛡️ Scudo)";
   } else if (state.my_double_vote) {
     $("menu-label").textContent = "Menu (⚡ 2x)";
   } else {
@@ -440,15 +548,24 @@ function buildMenuItems(state, isHost) {
     const done = tasks.filter((t) => t.done).length;
     const alliesCount = (state.fellow_traitors || []).length + (state.pending_traitors_count || 0);
     items.push({ id: "tasks", label: "📜 Le mie Task", badge: `${done}/${tasks.length}` });
+    if (state.can_kill) {
+      items.push({
+        id: "kill",
+        label: "💀 Kill un Leale",
+        badge: state.my_kill_target_pid ? "🎯" : "1x",
+      });
+    }
     items.push({ id: "allies", label: "🗡️ Altri Traditori", badge: `${alliesCount}` });
     items.push({ id: "role", label: "🎭 Il mio Ruolo" });
     items.push({ id: "guests", label: "👥 Invitati", badge: `${state.players.length}` });
   } else {
     if (hasLoyalMission) {
+      const isShield = state.loyal_mission.reward === "shield";
+      const dur = state.loyal_mission.duration_minutes || state.loyal_mission_minutes || 60;
       items.push({
         id: "loyal_mission",
-        label: "⚡ Missione Oraria",
-        badge: state.loyal_mission.done ? "✓ 2x" : "1h",
+        label: isShield ? "🛡️ Missione Scudo" : "⚡ Missione Voto 2x",
+        badge: state.loyal_mission.done ? (isShield ? "✓ 🛡️" : "✓ 2x") : `${dur}m`,
       });
     }
     items.push({ id: "role", label: "🏮 Il mio Ruolo" });
@@ -543,7 +660,12 @@ function render(state) {
   }
 
   if (state.phase === "lobby" || state.phase === "setup") {
-    setBodyTheme({ atHome: false });
+    setBodyTheme({ atHome: false, hasHud: isHost });
+    $("menu-wrap").hidden = !isHost;
+    if (isHost) {
+      updateHudClock();
+      buildMenuItems(state, true);
+    }
     renderLobby(state, isHost);
     const screen = state.phase === "lobby" ? "lobby" : isHost ? "setup" : "waiting";
     const entering = $(screen).hidden;
@@ -553,7 +675,12 @@ function render(state) {
   }
 
   if (state.phase === "tasks") {
-    setBodyTheme({ atHome: false });
+    setBodyTheme({ atHome: false, hasHud: isHost });
+    $("menu-wrap").hidden = !isHost;
+    if (isHost) {
+      updateHudClock();
+      buildMenuItems(state, true);
+    }
     renderTasksPhase(state, isHost);
     if ($("tasks-phase").hidden) show("tasks-phase");
     return;
@@ -565,17 +692,33 @@ function render(state) {
     return;
   }
 
+  if (state.phase === "killing") {
+    setBodyTheme({ atHome: false, hasHud: true });
+    $("menu-wrap").hidden = !isHost;
+    updateHudClock();
+    if (isHost) buildMenuItems(state, true);
+    renderKilling(state, isHost);
+    if ($("killing").hidden) show("killing");
+    return;
+  }
+
   if (state.phase === "voting") {
     setBodyTheme({ atHome: false, hasHud: true });
-    $("menu-wrap").hidden = true;
+    $("menu-wrap").hidden = !isHost;
     updateHudClock();
+    if (isHost) buildMenuItems(state, true);
     renderVoting(state, isHost);
     if ($("voting").hidden) show("voting");
     return;
   }
 
   if (state.phase === "results") {
-    setBodyTheme({ atHome: false, hasHud: false });
+    setBodyTheme({ atHome: false, hasHud: isHost });
+    $("menu-wrap").hidden = !isHost;
+    if (isHost) {
+      updateHudClock();
+      buildMenuItems(state, true);
+    }
     renderResults(state, isHost);
     if ($("results").hidden) show("results");
   }
@@ -583,7 +726,7 @@ function render(state) {
 
 /* === 1. Lobby & Setup === */
 
-let setup = { traitors: 1, tasksPerTraitor: 3, voteTime: "01:00", players: 0 };
+let setup = { traitors: 1, tasksPerTraitor: 3, voteTime: "01:00", loyalMinutes: 60, players: 0 };
 
 function renderLobby(state, isHost) {
   showCode(state.code);
@@ -594,7 +737,7 @@ function renderLobby(state, isHost) {
   $("count").textContent = `${n} ${n === 1 ? "Invitato" : "Invitati"}`;
   $("lobby-settings-summary").textContent =
     `${state.traitors_count} ${state.traitors_count === 1 ? "traditore" : "traditori"} · ` +
-    `${state.tasks_per_traitor} task · voto ore ${state.vote_time}`;
+    `${state.tasks_per_traitor} task · bonus Leali ${formatMinutesLabel(state.loyal_mission_minutes)} · voto ${state.vote_time}`;
 
   if (n === 0) {
     const emptyLi = document.createElement("li");
@@ -636,6 +779,7 @@ function renderSetup(state, entering) {
     traitors: state.traitors ?? state.traitors_count,
     tasksPerTraitor: state.tasks_per_traitor,
     voteTime: state.vote_time,
+    loyalMinutes: state.loyal_mission_minutes || 60,
     players: state.players.length,
   };
   $("total").textContent = `/ ${setup.players}`;
@@ -647,6 +791,12 @@ function renderSetup(state, entering) {
   }
   if (entering || document.activeElement !== $("vote-time")) {
     $("vote-time").value = setup.voteTime;
+  }
+  if (entering || document.activeElement !== $("loyal-mission-mins")) {
+    $("loyal-mission-mins").value = setup.loyalMinutes;
+  }
+  for (const chip of document.querySelectorAll("[data-loyal-preset]")) {
+    chip.classList.toggle("active", Number(chip.dataset.loyalPreset) === setup.loyalMinutes);
   }
   $("start-from-setup").disabled = setup.players < 2;
   checkTraitors();
@@ -868,6 +1018,15 @@ function renderNight(state) {
   updateHudClock();
   buildMenuItems(state, isHost);
 
+  if (nightView === "kill" && isTraitor) {
+    if (state.can_kill) {
+      container.replaceChildren();
+      renderKillPicker(container, state, false);
+      return;
+    }
+    nightView = "tasks";
+  }
+
   if (nightView === "tasks" && isTraitor) {
     renderTraitorTasksView(container, state);
     return;
@@ -1005,6 +1164,11 @@ function renderNight(state) {
   }
 
   if (isHost) {
+    const prevCustomFocus = document.activeElement?.id === "host-custom-loyal-mins";
+    const prevCustomValue = prevCustomFocus ? document.activeElement.value : null;
+
+    container.replaceChildren();
+
     const pill = document.createElement("span");
     pill.className = "role-pill host-pill";
     pill.textContent = "🖥️ Regia Host";
@@ -1020,9 +1184,80 @@ function renderNight(state) {
       `${state.traitors_count} ${state.traitors_count === 1 ? "Traditore" : "Traditori"} · ` +
       `${state.tasks_per_traitor} task a testa. Votazioni alle ${state.vote_time}.`;
 
+    const curMins = state.loyal_mission_minutes || 60;
+    const adminIntervalBox = document.createElement("div");
+    adminIntervalBox.className = "admin-interval-box";
+
+    const intervalLabel = document.createElement("strong");
+    intervalLabel.textContent = `Task Leali (⚡ Voto 2x / 🛡️ Scudo): ogni ${formatMinutesLabel(curMins)}`;
+
+    const hostLoyalStatus = document.createElement("p");
+    hostLoyalStatus.className = "small-note";
+    hostLoyalStatus.dataset.hostLoyalTimer = "1";
+    if (state.loyal_mission_expires_at) {
+      hostLoyalStatus.textContent =
+        `⚡🛡️ Prossima task Leale (${formatMinutesLabel(curMins)}) tra ${formatDurationMMSS(state.loyal_mission_expires_at)}`;
+    }
+
+    const presetRow = document.createElement("div");
+    presetRow.className = "preset-row";
+    for (const [mins, label] of [
+      [30, "Ogni 30 min"],
+      [60, "Ogni ora (60m)"],
+    ]) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "preset-chip" + (curMins === mins ? " active" : "");
+      chip.textContent = label;
+      chip.onclick = () => send({ type: "set_loyal_mission_interval", minutes: mins });
+      presetRow.appendChild(chip);
+    }
+
+    const customRow = document.createElement("div");
+    customRow.className = "admin-custom-row";
+    const customInput = document.createElement("input");
+    customInput.id = "host-custom-loyal-mins";
+    customInput.type = "text";
+    customInput.inputMode = "numeric";
+    customInput.maxLength = 3;
+    customInput.setAttribute("aria-label", "Minuti personalizzati task Leali");
+    customInput.value = prevCustomValue !== null ? prevCustomValue : String(curMins);
+    const minSpan = document.createElement("span");
+    minSpan.className = "small-note";
+    minSpan.textContent = "min";
+    const applyCustomBtn = document.createElement("button");
+    applyCustomBtn.type = "button";
+    applyCustomBtn.textContent = "Imposta";
+    const applyMinutes = () => {
+      const raw = customInput.value.trim();
+      const val = /^\d+$/.test(raw) ? Number(raw) : 0;
+      if (val < 1 || val > 300) {
+        $("message").textContent = "Inserisci un numero di minuti tra 1 e 300.";
+        return;
+      }
+      $("message").textContent = "";
+      send({ type: "set_loyal_mission_interval", minutes: val });
+    };
+    applyCustomBtn.onclick = applyMinutes;
+    customInput.onkeydown = (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        applyMinutes();
+      }
+    };
+    customRow.append(customInput, minSpan, applyCustomBtn);
+
+    const rotateLoyalBtn = document.createElement("button");
+    rotateLoyalBtn.type = "button";
+    rotateLoyalBtn.className = "secondary";
+    rotateLoyalBtn.textContent = "🔄 Estrai subito nuovo Leale (Task Bonus)";
+    rotateLoyalBtn.onclick = () => send({ type: "rotate_loyal_mission" });
+
+    adminIntervalBox.append(intervalLabel, hostLoyalStatus, presetRow, customRow, rotateLoyalBtn);
+
     const sub = document.createElement("p");
     sub.className = "small-note";
-    sub.textContent = "Comandi Host per gestire il timer e le votazioni:";
+    sub.textContent = "Comandi Host per timer partita, fase Kill e votazioni:";
 
     const box = document.createElement("div");
     box.className = "host-controls-box";
@@ -1044,14 +1279,8 @@ function renderNight(state) {
 
     const voteNow = document.createElement("button");
     voteNow.type = "button";
-    voteNow.textContent = "Apri le Votazioni Ora";
+    voteNow.textContent = "Passa a Kill / Votazioni Ora";
     voteNow.onclick = () => send({ type: "start_voting_now" });
-
-    const rotateLoyalBtn = document.createElement("button");
-    rotateLoyalBtn.type = "button";
-    rotateLoyalBtn.className = "secondary";
-    rotateLoyalBtn.textContent = "🔄 Estrai nuovo Leale (Missione 1h)";
-    rotateLoyalBtn.onclick = () => send({ type: "rotate_loyal_mission" });
 
     const guestsBtn = document.createElement("button");
     guestsBtn.type = "button";
@@ -1062,15 +1291,12 @@ function renderNight(state) {
       renderNight(latestState);
     };
 
-    const hostLoyalStatus = document.createElement("p");
-    hostLoyalStatus.className = "small-note";
-    hostLoyalStatus.dataset.hostLoyalTimer = "1";
-    if (state.loyal_mission_expires_at) {
-      hostLoyalStatus.textContent = `⚡ Prossima estrazione Leale tra ${formatDurationMMSS(state.loyal_mission_expires_at)}`;
+    box.append(row, voteNow, guestsBtn);
+    container.append(pill, title, summary, adminIntervalBox, sub, box);
+    if (prevCustomFocus) {
+      customInput.focus();
+      customInput.setSelectionRange(customInput.value.length, customInput.value.length);
     }
-
-    box.append(row, voteNow, rotateLoyalBtn, guestsBtn);
-    container.append(pill, title, summary, hostLoyalStatus, sub, box);
     return;
   }
 
@@ -1122,13 +1348,20 @@ function renderNight(state) {
   container.append(pill, title, desc);
 
   if (!isTraitor && state.loyal_mission) {
+    const isShield = state.loyal_mission.reward === "shield";
     const lmBox = document.createElement("div");
     lmBox.className = "loyal-mission-banner";
 
     const lmHead = document.createElement("strong");
-    lmHead.textContent = state.loyal_mission.done
-      ? "⚡ Missione Oraria completata! (Voto 2x attivo)"
-      : "⚡ Sei stato selezionato per la Missione Oraria!";
+    if (state.loyal_mission.done) {
+      lmHead.textContent = isShield
+        ? "🛡️ Missione completata! (Scudo Anti-Kill attivo)"
+        : "⚡ Missione completata! (Voto 2x attivo)";
+    } else {
+      lmHead.textContent = isShield
+        ? "🛡️ Sei stato estratto per la Missione Scudo!"
+        : "⚡ Sei stato estratto per la Missione Voto Doppio!";
+    }
 
     const lmTimer = document.createElement("span");
     lmTimer.className = "loyal-mission-timer";
@@ -1139,7 +1372,9 @@ function renderNight(state) {
     lmBtn.type = "button";
     lmBtn.textContent = state.loyal_mission.done
       ? "Vedi / Modifica Report Missione"
-      : "Apri la tua Task Oraria (Voto 2x)";
+      : isShield
+        ? "Apri Task per ottenere lo Scudo"
+        : "Apri Task per il Voto Doppio (2x)";
     lmBtn.onclick = () => {
       nightView = "loyal_mission";
       renderNight(latestState);
@@ -1147,11 +1382,18 @@ function renderNight(state) {
 
     lmBox.append(lmHead, lmTimer, lmBtn);
     container.append(lmBox);
-  } else if (!isTraitor && state.my_double_vote) {
+  }
+  if (!isTraitor && state.my_double_vote && !(state.loyal_mission && state.loyal_mission.reward !== "shield" && state.loyal_mission.done)) {
     const dv = document.createElement("p");
     dv.className = "double-vote-banner";
     dv.textContent = "⚡ Voto Doppio sbloccato! Alle votazioni finali le tue scelte varranno 2 punti.";
     container.append(dv);
+  }
+  if (!isTraitor && state.my_has_shield && !(state.loyal_mission && state.loyal_mission.reward === "shield" && state.loyal_mission.done)) {
+    const sh = document.createElement("p");
+    sh.className = "shield-banner";
+    sh.textContent = "🛡️ Scudo Anti-Kill attivo! Sei protetto se un Traditore prova a eliminarti.";
+    container.append(sh);
   }
 
   container.append(actionBtn, coverBtn);
@@ -1170,6 +1412,9 @@ function renderLoyalMissionView(container, state) {
     }
   }
 
+  const isShield = lm.reward === "shield";
+  const durLabel = formatMinutesLabel(lm.duration_minutes || state.loyal_mission_minutes || 60);
+
   let root = container.querySelector("[data-loyal-mission-root]");
   if (!root || root.dataset.missionId !== lm.id) {
     container.replaceChildren();
@@ -1180,10 +1425,10 @@ function renderLoyalMissionView(container, state) {
 
     const pill = document.createElement("span");
     pill.className = "role-pill loyal";
-    pill.textContent = "⚡ Missione Oraria Leale";
+    pill.textContent = isShield ? "🛡️ Missione Scudo Leale" : "⚡ Missione Voto Doppio";
 
     const title = document.createElement("h2");
-    title.textContent = "Guadagna il Voto Doppio (2x)";
+    title.textContent = isShield ? "Ottieni lo Scudo Anti-Kill" : "Guadagna il Voto Doppio (2x)";
 
     const timerBadge = document.createElement("span");
     timerBadge.className = "loyal-mission-timer";
@@ -1191,8 +1436,9 @@ function renderLoyalMissionView(container, state) {
 
     const info = document.createElement("p");
     info.className = "small-note";
-    info.textContent =
-      "Completa e riporta questa task entro 1 ora: il tuo voto finale varrà DOPPIO (2 punti)! Scaduto il tempo non potrai più completarla.";
+    info.textContent = isShield
+      ? `Completa e riporta questa task entro ${durLabel}: otterrai uno SCUDO segreto per non farti killare dai Traditori!`
+      : `Completa e riporta questa task entro ${durLabel}: il tuo voto finale varrà DOPPIO (2 punti)!`;
 
     const item = document.createElement("div");
     item.className = "task-check-item";
@@ -1218,7 +1464,7 @@ function renderLoyalMissionView(container, state) {
     reportHead.className = "task-report-head";
     const reportLabel = document.createElement("label");
     reportLabel.htmlFor = "loyal-mission-report";
-    reportLabel.textContent = "📝 Report (entro 1 ora)";
+    reportLabel.textContent = `📝 Report (entro ${durLabel})`;
     const reportStatus = document.createElement("span");
     reportStatus.className = "task-report-status";
     reportStatus.dataset.loyalReportStatus = "1";
@@ -1247,10 +1493,12 @@ function renderLoyalMissionView(container, state) {
     item.append(topRow, reportBox);
 
     const statusBanner = document.createElement("p");
-    statusBanner.className = "double-vote-banner";
+    statusBanner.className = isShield ? "shield-banner" : "double-vote-banner";
     statusBanner.dataset.loyalDoneBanner = "1";
     statusBanner.hidden = true;
-    statusBanner.textContent = "🏆 Task completata in tempo! Alle votazioni finali il tuo voto varrà 2x!";
+    statusBanner.textContent = isShield
+      ? "🛡️ Scudo sbloccato! Se un Traditore proverà a killarti prima delle votazioni, sarai protetto!"
+      : "🏆 Task completata in tempo! Alle votazioni finali il tuo voto varrà 2x!";
 
     const backBtn = document.createElement("button");
     backBtn.type = "button";
@@ -1327,11 +1575,41 @@ function renderTraitorTasksView(container, state) {
     hint.className = "small-note";
     hint.textContent = "Spunta le task svolte e tocca la freccia ▾ a destra per aprire o chiudere il report.";
 
-    root.append(pill, title, sub, list, hint);
+    const killBanner = document.createElement("div");
+    killBanner.className = "kill-unlock-banner";
+    killBanner.dataset.killUnlockBox = "1";
+    killBanner.hidden = true;
+    const killInfo = document.createElement("strong");
+    killInfo.dataset.killUnlockText = "1";
+    const killOpenBtn = document.createElement("button");
+    killOpenBtn.type = "button";
+    killOpenBtn.dataset.killUnlockBtn = "1";
+    killOpenBtn.onclick = () => {
+      flushPendingReports();
+      nightView = "kill";
+      renderNight(latestState);
+    };
+    killBanner.append(killInfo, killOpenBtn);
+
+    root.append(pill, title, sub, list, killBanner, hint);
     container.appendChild(root);
   }
 
   root.querySelector("[data-tasks-subtitle]").textContent = subText;
+  const killBanner = root.querySelector("[data-kill-unlock-box]");
+  if (killBanner) {
+    killBanner.hidden = !state.can_kill;
+    if (state.can_kill) {
+      const loyals = state.killable_loyals || [];
+      const chosen = loyals.find((l) => l.pid === state.my_kill_target_pid);
+      killBanner.querySelector("[data-kill-unlock-text]").textContent = chosen
+        ? `💀 Kill pronta per fine notte: ${chosen.name}`
+        : "💀 Tutte le task completate! Puoi eliminare 1 Leale prima delle votazioni.";
+      killBanner.querySelector("[data-kill-unlock-btn]").textContent = chosen
+        ? "Cambia bersaglio Kill"
+        : "Scegli il Leale da killare";
+    }
+  }
   const list = root.querySelector("[data-tasks-list]");
 
   // Rimuove eventuali card non più presenti (es. nuova partita)
@@ -1478,7 +1756,144 @@ function renderTraitorTasksView(container, state) {
   }
 }
 
-/* === 4. Fase Votazioni (ogni invitato esprime N voti = numero Traditori) === */
+function renderKillPicker(container, state, inKillingPhase) {
+  const pill = document.createElement("span");
+  pill.className = "role-pill traitor";
+  pill.textContent = "💀 Uccisione Segreta";
+
+  const title = document.createElement("h2");
+  title.textContent = inKillingPhase ? "Effettua la tua Kill" : "Scegli chi eliminare";
+
+  const sub = document.createElement("p");
+  sub.className = "small-note";
+  sub.textContent = inKillingPhase
+    ? "Hai completato tutte le task! Scegli dalla lista dei Leali chi eliminare prima delle votazioni (il giocatore killato non potrà votare):"
+    : "Hai completato tutte le tue task! Scegli un Leale da eliminare prima delle votazioni (puoi cambiarlo fino a fine notte):";
+
+  const loyals = state.killable_loyals || [];
+  const hasUntargeted = loyals.some((l) => !l.targeted_by);
+  const ul = document.createElement("ul");
+  ul.className = "ballot-list";
+
+  if (loyals.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "small-note";
+    empty.textContent = "Nessun Leale disponibile in questo momento.";
+    container.append(pill, title, sub, empty);
+  } else {
+    for (const l of loyals) {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isSelected = state.my_kill_target_pid === l.pid;
+      const lockedByAlly = Boolean(l.targeted_by) && !isSelected && hasUntargeted;
+      btn.className = "suspect-btn" + (isSelected ? " selected" : "");
+      btn.disabled = lockedByAlly;
+
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = `🏮 ${l.name}`;
+
+      const markSpan = document.createElement("span");
+      if (isSelected) {
+        markSpan.textContent = "💀 Vittima scelta";
+      } else if (l.targeted_by) {
+        markSpan.textContent = `🗡️ Scelto da ${l.targeted_by}`;
+      } else {
+        markSpan.textContent = "Elimina";
+      }
+
+      btn.append(nameSpan, markSpan);
+      btn.onclick = () => {
+        if (!inKillingPhase && isSelected) {
+          send({ type: "set_kill_target", target_pid: "" });
+        } else {
+          send({ type: "set_kill_target", target_pid: l.pid });
+        }
+      };
+      li.appendChild(btn);
+      ul.appendChild(li);
+    }
+    container.append(pill, title, sub, ul);
+  }
+
+  if (inKillingPhase) {
+    const skipBtn = document.createElement("button");
+    skipBtn.type = "button";
+    skipBtn.className = "secondary";
+    skipBtn.textContent = "Non uccidere nessuno e passa al Voto";
+    skipBtn.onclick = () => send({ type: "set_kill_target", target_pid: "" });
+    container.appendChild(skipBtn);
+  } else {
+    const backBtn = document.createElement("button");
+    backBtn.type = "button";
+    backBtn.className = "secondary";
+    backBtn.textContent = "Torna alle mie Task";
+    backBtn.onclick = () => {
+      nightView = "tasks";
+      renderNight(latestState);
+    };
+    container.appendChild(backBtn);
+  }
+}
+
+function renderKilling(state, isHost) {
+  const container = $("killing-body");
+  container.replaceChildren();
+
+  const doneCount = (state.kills_total_count || 0) - (state.kills_pending_count || 0);
+  const totalCount = state.kills_total_count || 0;
+
+  if (isHost) {
+    const pill = document.createElement("span");
+    pill.className = "role-pill host-pill";
+    pill.textContent = "🖥️ Regia Host";
+
+    const title = document.createElement("h2");
+    title.textContent = "Fase Kill in corso";
+
+    const desc = document.createElement("p");
+    desc.className = "small-note";
+    desc.textContent =
+      `I Traditori che hanno completato tutte le task stanno scegliendo la vittima prima della Tavola Rotonda (${doneCount} / ${totalCount} pronti).`;
+
+    const skipBtn = document.createElement("button");
+    skipBtn.type = "button";
+    skipBtn.textContent = "Passa subito alle Votazioni";
+    skipBtn.onclick = () => send({ type: "skip_killing_to_voting" });
+
+    container.append(pill, title, desc, skipBtn);
+    return;
+  }
+
+  if (state.can_kill && !state.my_kill_confirmed) {
+    renderKillPicker(container, state, true);
+    return;
+  }
+
+  if (state.can_kill && state.my_kill_confirmed) {
+    const pill = document.createElement("span");
+    pill.className = "role-pill traitor";
+    pill.textContent = "💀 Kill Registrata";
+
+    const title = document.createElement("h2");
+    title.textContent = "Scelta confermata";
+
+    const sub = document.createElement("p");
+    sub.className = "small-note";
+    sub.textContent = `In attesa che tutti i Traditori idonei confermino (${doneCount} / ${totalCount})…`;
+    container.append(pill, title, sub);
+    return;
+  }
+
+  const title = document.createElement("h2");
+  title.textContent = "🌑 Calano le Tenebre…";
+  const sub = document.createElement("p");
+  sub.className = "small-note";
+  sub.textContent = "La notte è terminata! Preparazione della Tavola Rotonda in corso…";
+  container.append(title, sub);
+}
+
+/* === 4. Fase Votazioni (ogni invitato vivo esprime N voti = numero Traditori) === */
 
 function autoSizeReportTextarea(area) {
   area.style.height = "auto";
@@ -1487,10 +1902,53 @@ function autoSizeReportTextarea(area) {
 
 function renderVoting(state, isHost) {
   const nRequired = state.traitors_count;
-  const showWaiting = isHost || Boolean(state.my_voted);
+  const isKilled = !isHost && Boolean(state.my_killed);
+  const showWaiting = isHost || (!isKilled && Boolean(state.my_voted));
+  const aliveTotal = state.alive_voters_count ?? state.players.filter((p) => !p.killed).length;
 
-  $("voting-ballot").hidden = showWaiting;
-  $("voting-done").hidden = !showWaiting;
+  const killsBanner = $("voting-kills-banner");
+  killsBanner.replaceChildren();
+  const killedNames = state.night_kills?.killed_names || [];
+  const shieldedCount = state.night_kills?.shielded_count || 0;
+  const bannerLines = [];
+  if (killedNames.length > 0) {
+    bannerLines.push(
+      killedNames.length === 1
+        ? `💀 Eliminato dai Traditori: ${killedNames[0]} (non può votare)`
+        : `💀 Eliminati dai Traditori: ${killedNames.join(", ")} (non possono votare)`
+    );
+  }
+  if (state.my_shield_saved) {
+    bannerLines.push("🛡️ Il tuo Scudo ha bloccato l'attacco di un Traditore! Sei vivo e puoi votare!");
+  } else if (shieldedCount > 0) {
+    bannerLines.push(
+      shieldedCount === 1
+        ? "🛡️ Uno Scudo ha bloccato un tentativo di kill dei Traditori!"
+        : `🛡️ ${shieldedCount} Scudi hanno bloccato tentativi di kill dei Traditori!`
+    );
+  }
+  killsBanner.hidden = bannerLines.length === 0;
+  for (const line of bannerLines) {
+    const p = document.createElement("p");
+    p.className = "small-note";
+    p.style.fontWeight = "700";
+    p.textContent = line;
+    killsBanner.appendChild(p);
+  }
+
+  $("voting-killed").hidden = !isKilled;
+  $("voting-ballot").hidden = isKilled || showWaiting;
+  $("voting-done").hidden = isKilled || !showWaiting;
+
+  const missingAlive = state.players.filter((p) => !p.killed && !p.voted).map((p) => p.name);
+
+  if (isKilled) {
+    $("killed-voting-progress").textContent = `Hanno votato: ${state.voted_count || 0} / ${aliveTotal} in vita`;
+    $("killed-voting-missing").textContent = missingAlive.length
+      ? `Mancano: ${missingAlive.join(", ")}`
+      : "Tutti i sopravvissuti hanno votato!";
+    return;
+  }
 
   if (!showWaiting) {
     const dvBadge = $("voting-double-badge");
@@ -1504,7 +1962,7 @@ function renderVoting(state, isHost) {
     const parola = nRequired === 1 ? "1 sospettato" : `${nRequired} sospettati diversi`;
     $("voting-instruction").textContent = `Ci sono ${nRequired} Traditori in partita: vota ${parola}.`;
 
-    const candidates = state.players.filter((p) => !p.me);
+    const candidates = state.players.filter((p) => !p.me && !p.killed);
     const validIds = new Set(candidates.map((c) => c.pid));
     for (const id of Array.from(selectedVotes)) {
       if (!validIds.has(id)) selectedVotes.delete(id);
@@ -1559,12 +2017,11 @@ function renderVoting(state, isHost) {
       const votedNames = (state.my_votes || []).map((pid) => pidToName[pid] || "?");
       $("my-votes-summary").textContent = `Hai votato: ${votedNames.join(", ")}`;
     }
-    $("voting-progress").textContent = `Hanno votato: ${state.voted_count || 0} / ${state.players.length}`;
-    const missing = state.players.filter((p) => !p.voted).map((p) => p.name);
+    $("voting-progress").textContent = `Hanno votato: ${state.voted_count || 0} / ${aliveTotal} in vita`;
     $("voting-missing").hidden = isHost;
     if (!isHost) {
-      $("voting-missing").textContent = missing.length
-        ? `Mancano: ${missing.join(", ")}`
+      $("voting-missing").textContent = missingAlive.length
+        ? `Mancano: ${missingAlive.join(", ")}`
         : "Tutti hanno votato!";
     }
 
@@ -1588,7 +2045,7 @@ function renderVoting(state, isHost) {
           right.className = "player-row-actions";
           const st = document.createElement("span");
           st.className = "guest-status";
-          st.textContent = p.voted ? "✓ Votato" : "⏳ Attesa";
+          st.textContent = p.killed ? "💀 Eliminato" : p.voted ? "✓ Votato" : "⏳ Attesa";
           right.append(st, createKickButton(p, () => renderVoting(latestState, true)));
 
           li.append(span, right);
@@ -1644,6 +2101,16 @@ function renderResults(state, isHost) {
       else tag.textContent = `TASK ${tr.tasks_done}/${tr.tasks_total}`;
       head.append(nameEl, tag);
       card.appendChild(head);
+
+      if (tr.kill_event) {
+        const kn = document.createElement("div");
+        const isShielded = tr.kill_event.outcome === "shielded";
+        kn.className = "traitor-kill-note" + (isShielded ? " shielded" : "");
+        kn.textContent = isShielded
+          ? `🛡️ Tentata kill su ${tr.kill_event.victim_name} (bloccata dallo Scudo!)`
+          : `💀 Ha eliminato: ${tr.kill_event.victim_name}`;
+        card.appendChild(kn);
+      }
 
       const doneTasks = (tr.tasks || []).filter((t) => t.done);
       if (doneTasks.length === 0) {
@@ -1725,14 +2192,19 @@ function renderResults(state, isHost) {
         nameEl.textContent = `🏮 ${lb.name}`;
         const tag = document.createElement("span");
         tag.className = "outcome-tag win";
-        tag.textContent = "⚡ VOTO 2x";
+        const bonusParts = [];
+        if (lb.double_vote) bonusParts.push("⚡ 2x");
+        if (lb.shield_used) bonusParts.push("🛡️ SCUDO USATO");
+        else if (lb.has_shield) bonusParts.push("🛡️ SCUDO");
+        tag.textContent = bonusParts.join(" · ") || "BONUS";
         head.append(nameEl, tag);
         card.appendChild(head);
 
         for (const m of lb.missions || []) {
           const row = document.createElement("div");
           row.className = "traitor-task-mini";
-          row.textContent = `✓ ${m.text}`;
+          const rIcon = m.reward === "shield" ? "🛡️" : "⚡";
+          row.textContent = `${rIcon} ✓ ${m.text}`;
           card.appendChild(row);
           if ((m.report || "").trim()) {
             const rep = document.createElement("p");
@@ -1760,6 +2232,18 @@ function renderResults(state, isHost) {
         b.className = "double-badge";
         b.textContent = "⚡ 2x";
         left.appendChild(b);
+      }
+      if (entry.has_shield) {
+        const sb = document.createElement("span");
+        sb.className = "shield-badge";
+        sb.textContent = entry.shield_used ? "🛡️ Salvato" : "🛡️ Scudo";
+        left.appendChild(sb);
+      }
+      if (entry.killed) {
+        const kb = document.createElement("span");
+        kb.className = "killed-badge";
+        kb.textContent = "💀 Kill";
+        left.appendChild(kb);
       }
 
       const rightWrap = document.createElement("span");
@@ -1895,6 +2379,49 @@ $("vote-time").onchange = () => {
     send({ type: "set_vote_time", vote_time: val });
   }
 };
+
+function checkLoyalMissionMinutes() {
+  const text = $("loyal-mission-mins").value.trim();
+  const value = /^\d+$/.test(text) ? Number(text) : 0;
+  return value >= 1 && value <= 300 ? value : null;
+}
+
+$("loyal-mission-mins").oninput = () => {
+  const val = checkLoyalMissionMinutes();
+  if (val !== null) {
+    setup.loyalMinutes = val;
+    for (const chip of document.querySelectorAll("[data-loyal-preset]")) {
+      chip.classList.toggle("active", Number(chip.dataset.loyalPreset) === val);
+    }
+    send({ type: "set_loyal_mission_interval", minutes: val });
+  }
+};
+$("loyal-mission-mins").onblur = () => {
+  if (checkLoyalMissionMinutes() === null) {
+    $("loyal-mission-mins").value = setup.loyalMinutes;
+  }
+};
+$("loyal-mins-dec").onclick = () => {
+  const cur = checkLoyalMissionMinutes() || setup.loyalMinutes;
+  const step = cur <= 15 ? 5 : 15;
+  const next = Math.max(1, cur - step);
+  $("loyal-mission-mins").value = next;
+  $("loyal-mission-mins").oninput();
+};
+$("loyal-mins-inc").onclick = () => {
+  const cur = checkLoyalMissionMinutes() || setup.loyalMinutes;
+  const step = cur < 15 ? 5 : 15;
+  const next = Math.min(300, cur + step);
+  $("loyal-mission-mins").value = next;
+  $("loyal-mission-mins").oninput();
+};
+for (const chip of document.querySelectorAll("[data-loyal-preset]")) {
+  chip.onclick = () => {
+    const mins = Number(chip.dataset.loyalPreset);
+    $("loyal-mission-mins").value = mins;
+    $("loyal-mission-mins").oninput();
+  };
+}
 
 clockTimer = setInterval(updateHudClock, 1000);
 updateRejoinButton();

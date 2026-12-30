@@ -8,7 +8,7 @@ import aiohttp
 from fallback_tasks import FALLBACK_TASKS
 
 ENV_FILE = Path(__file__).parent / ".env"
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 MAX_TASK_LEN = 140
 
@@ -82,10 +82,10 @@ async def generate_party_task(exclude: list[str] | None = None) -> tuple[str, st
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
                 "temperature": 1.1,
-                "maxOutputTokens": 120,
+                "maxOutputTokens": 512,
             },
         }
-        timeout = aiohttp.ClientTimeout(total=6)
+        timeout = aiohttp.ClientTimeout(total=10)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(
@@ -98,11 +98,15 @@ async def generate_party_task(exclude: list[str] | None = None) -> tuple[str, st
                         candidates = data.get("candidates") or []
                         if candidates:
                             parts = candidates[0].get("content", {}).get("parts") or []
-                            raw = "".join(p.get("text", "") for p in parts)
+                            raw = "".join(p.get("text", "") for p in parts if not p.get("thought"))
                             cleaned = _clean_task_text(raw)
                             if len(cleaned) >= 12:
                                 return cleaned, "gemini"
-        except (aiohttp.ClientError, TimeoutError, ValueError, KeyError):
-            pass
+                        print(f"[AI] Risposta Gemini vuota o troppo corta: {data}")
+                    else:
+                        err_body = (await resp.text())[:300]
+                        print(f"[AI] Errore Gemini HTTP {resp.status}: {err_body}")
+        except (aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
+            print(f"[AI] Eccezione chiamata Gemini: {exc!r}")
 
     return pick_fallback_task(excluded_list), "fallback"

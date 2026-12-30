@@ -1,8 +1,13 @@
 """Pool locale di task di emergenza per la festa di Capodanno (usato se manca GEMINI_API_KEY o internet)."""
 
 FALLBACK_TASKS = [
+
     "Fai pronunciare la parola 'lenticchie' a due invitati diversi in meno di 5 minuti.",
-    "Convinci qualcuno a fare un brindisi dedicato a una cosa assurda successa quest'anno.",
+    "Fai assaggiare o offrire delle patatine/stuzzichini da qualcuno ad almeno altri due invitati.",
+]
+
+"""
+"Convinci qualcuno a fare un brindisi dedicato a una cosa assurda successa quest'anno.",
     "Scatta un selfie con almeno 4 invitati senza dire che ti serve per il gioco.",
     "Chiedi a tre persone diverse qual è il loro buon proposito più improbabile per l'anno nuovo.",
     "Fai cambiare canzone o alzare il volume della musica convincendo qualcun altro a chiederlo.",
@@ -39,6 +44,5 @@ FALLBACK_TASKS = [
     "Riesci a dare il cinque ('high five') a tre invitati diversi con scuse credibili.",
     "Fai scegliere a un invitato un numero fortunato per l'anno nuovo tra 1 e 90.",
     "Dì 'ottima osservazione!' almeno 3 volte in conversazioni diverse senza ridere.",
-    "Convinci qualcuno a fare una previsione assurda su cosa succederà nel nuovo anno.",
-    "Fai assaggiare o offrire delle patatine/stuzzichini da qualcuno ad almeno altri due invitati.",
-]
+    "Convinci qualcuno a fare una previsione assurda su cosa succederà nel nuovo anno."
+"""

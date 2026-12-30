@@ -124,6 +124,14 @@ p { margin: 0; }
 .menu-item:hover, .menu-item.active {
   background: rgba(122, 31, 22, .65);
 }
+.menu-item.danger {
+  color: var(--error);
+}
+.menu-item.danger.armed {
+  background: var(--wax);
+  color: var(--cream);
+  font-weight: 700;
+}
 .menu-item .badge {
   font-size: .8rem;
   padding: .1rem .42rem;
@@ -660,6 +668,127 @@ li {
   font-size: .72rem;
   font-weight: 700;
   vertical-align: middle;
+}
+.shield-badge {
+  display: inline-block;
+  margin-left: .3rem;
+  padding: .05rem .38rem;
+  border-radius: 999px;
+  background: #1c4b70;
+  color: var(--cream);
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .72rem;
+  font-weight: 700;
+  vertical-align: middle;
+}
+.killed-badge {
+  display: inline-block;
+  margin-left: .3rem;
+  padding: .05rem .38rem;
+  border-radius: 999px;
+  background: var(--wax);
+  color: var(--cream);
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .72rem;
+  font-weight: 700;
+  vertical-align: middle;
+}
+.shield-banner {
+  width: 100%;
+  padding: .45rem .65rem;
+  border-radius: .45rem;
+  background: rgba(28, 75, 112, .16);
+  border: 1.5px solid #1c4b70;
+  color: #143854;
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .88rem;
+  font-weight: 700;
+}
+.kill-unlock-banner {
+  width: 100%;
+  padding: .55rem .7rem;
+  border-radius: .5rem;
+  background: rgba(122, 31, 22, .15);
+  border: 1.5px solid var(--wax);
+  display: flex;
+  flex-direction: column;
+  gap: .35rem;
+  font-size: .96rem;
+}
+.kills-summary-box {
+  width: 100%;
+  padding: .5rem .65rem;
+  border-radius: .45rem;
+  background: rgba(122, 31, 22, .13);
+  border: 1px solid rgba(122, 31, 22, .45);
+  font-size: .95rem;
+  display: flex;
+  flex-direction: column;
+  gap: .25rem;
+}
+.preset-row {
+  display: flex;
+  gap: .4rem;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+.preset-chip {
+  min-width: 0;
+  padding: .24rem .65rem;
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .82rem;
+  font-weight: 600;
+  background: rgba(58, 34, 16, .12);
+  color: var(--ink);
+  border: 1px solid #3a221055;
+  border-radius: 999px;
+}
+.preset-chip.active {
+  background: var(--wax);
+  color: var(--cream);
+  border-color: var(--wax);
+}
+.admin-interval-box {
+  width: 100%;
+  padding: .5rem .55rem;
+  border-radius: .45rem;
+  background: rgba(255, 255, 255, .2);
+  border: 1px solid #3a221038;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: .4rem;
+}
+.admin-custom-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  width: 100%;
+}
+.admin-custom-row input {
+  width: 4.4rem;
+  margin: 0;
+  font-size: 1.2rem;
+}
+.admin-custom-row button {
+  min-width: 0;
+  padding: .35rem .7rem;
+  font-size: .9rem;
+}
+.traitor-kill-note {
+  font-family: Jost, system-ui, sans-serif;
+  font-size: .84rem;
+  font-weight: 700;
+  padding: .22rem .45rem;
+  margin-bottom: .25rem;
+  border-radius: .35rem;
+  background: rgba(122, 31, 22, .12);
+  color: var(--wax);
+}
+.traitor-kill-note.shielded {
+  background: rgba(28, 75, 112, .14);
+  color: #143854;
 }
 
 /* Scheda di Votazione (01:00) */

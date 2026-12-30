@@ -28,7 +28,10 @@ MAX_TASKS_PER_PLAYER = 3
 MAX_TASKS_PER_TRAITOR = 10
 # Una festa di Capodanno dura tutta la sera: teniamo vive le stanze per 16 ore
 ROOM_TTL = 16 * 60 * 60
-LOYAL_MISSION_DURATION = 60 * 60  # 1 ora per completare e reportare la task da Leale
+DEFAULT_LOYAL_MISSION_MINUTES = 60
+MIN_LOYAL_MISSION_MINUTES = 1
+MAX_LOYAL_MISSION_MINUTES = 300
+KILL_PHASE_TIMEOUT_SEC = 90
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
@@ -43,10 +46,24 @@ class Player:
     role: str = "loyal"  # "loyal" oppure "traitor" (diventa "traitor" solo dopo aver accettato)
     traitor_offer: str = "none"  # "none" | "pending" | "accepted" | "declined"
     assigned_tasks: list[dict] = field(default_factory=list)  # [{id, text, done, report}]
-    double_vote: bool = False  # True se il Leale ha completato la task oraria entro 1 ora
-    completed_loyal_missions: list[dict] = field(default_factory=list)  # [{id, text, report}]
+    double_vote: bool = False  # True se il Leale ha completato una task Voto Doppio entro il limite
+    has_shield: bool = False  # True se il Leale ha completato una task Scudo entro il limite
+    shield_used: bool = False  # True se lo Scudo ha bloccato una kill dei Traditori
+    killed: bool = False  # True se eliminato da un Traditore prima delle votazioni (non può votare)
+    killed_by: str = ""  # Nome del Traditore che lo ha eliminato (mostrato nei risultati)
+    kill_target_pid: str | None = None  # Bersaglio scelto dal Traditore (se ha completato tutte le task)
+    kill_confirmed: bool = False  # True quando il Traditore ha confermato la scelta kill
+    completed_loyal_missions: list[dict] = field(default_factory=list)  # [{id, text, report, reward}]
     votes: list[str] = field(default_factory=list)  # lista di pid votati
     voted: bool = False
+
+    @property
+    def all_tasks_done(self) -> bool:
+        return (
+            self.role == "traitor"
+            and len(self.assigned_tasks) > 0
+            and all(bool(t.get("done")) for t in self.assigned_tasks)
+        )
 
     def to_dict(self) -> dict:
         return {
@@ -59,6 +76,12 @@ class Player:
             "traitor_offer": self.traitor_offer,
             "assigned_tasks": self.assigned_tasks,
             "double_vote": self.double_vote,
+            "has_shield": self.has_shield,
+            "shield_used": self.shield_used,
+            "killed": self.killed,
+            "killed_by": self.killed_by,
+            "kill_target_pid": self.kill_target_pid,
+            "kill_confirmed": self.kill_confirmed,
             "completed_loyal_missions": self.completed_loyal_missions,
             "votes": self.votes,
             "voted": self.voted,
@@ -86,11 +109,18 @@ class Player:
                 for t in d.get("assigned_tasks", [])
             ],
             double_vote=bool(d.get("double_vote", False)),
+            has_shield=bool(d.get("has_shield", False)),
+            shield_used=bool(d.get("shield_used", False)),
+            killed=bool(d.get("killed", False)),
+            killed_by=str(d.get("killed_by", "")),
+            kill_target_pid=d.get("kill_target_pid") or None,
+            kill_confirmed=bool(d.get("kill_confirmed", False)),
             completed_loyal_missions=[
                 {
                     "id": str(m.get("id", "")),
                     "text": str(m.get("text", "")),
                     "report": str(m.get("report", "")),
+                    "reward": str(m.get("reward", "double_vote")),
                 }
                 for m in d.get("completed_loyal_missions", [])
             ],
@@ -105,13 +135,17 @@ class Room:
     host_token: str
     # Connessione WebSocket del computer Host (non è un giocatore: né Leale né Traditore)
     host_ws: web.WebSocketResponse | None = field(default=None, repr=False, compare=False)
-    # Fasi: "lobby" -> "setup" -> "tasks" -> "night" -> "voting" -> "results"
+    # Fasi: "lobby" -> "setup" -> "tasks" -> "night" -> "killing" -> "voting" -> "results"
     phase: str = "lobby"
     traitors: int = 1
     tasks_per_traitor: int = 3
     vote_time: str = "01:00"
+    loyal_mission_minutes: int = DEFAULT_LOYAL_MISSION_MINUTES
+    next_loyal_reward: str = "double_vote"  # alterna "double_vote" e "shield"
     voting_deadline_ts: float | None = None
-    # Missione oraria segreta per un Leale a caso: {id, player_token, text, started_at, expires_at, done, report}
+    killing_deadline_ts: float | None = None
+    kill_events: list[dict] = field(default_factory=list)
+    # Missione periodica segreta per un Leale a caso: {id, player_token, text, reward, duration_minutes, started_at, expires_at, done, report}
     loyal_mission: dict | None = None
     loyal_mission_history: list[str] = field(default_factory=list)
     used_loyal_tasks: list[str] = field(default_factory=list)
@@ -140,7 +174,11 @@ class Room:
             "traitors": self.traitors,
             "tasks_per_traitor": self.tasks_per_traitor,
             "vote_time": self.vote_time,
+            "loyal_mission_minutes": self.loyal_mission_minutes,
+            "next_loyal_reward": self.next_loyal_reward,
             "voting_deadline_ts": self.voting_deadline_ts,
+            "killing_deadline_ts": self.killing_deadline_ts,
+            "kill_events": self.kill_events,
             "loyal_mission": self.loyal_mission,
             "loyal_mission_history": self.loyal_mission_history,
             "used_loyal_tasks": self.used_loyal_tasks,
@@ -158,7 +196,14 @@ class Room:
             traitors=int(d.get("traitors", 1)),
             tasks_per_traitor=int(d.get("tasks_per_traitor", 3)),
             vote_time=d.get("vote_time", "01:00"),
+            loyal_mission_minutes=max(
+                MIN_LOYAL_MISSION_MINUTES,
+                min(MAX_LOYAL_MISSION_MINUTES, int(d.get("loyal_mission_minutes", DEFAULT_LOYAL_MISSION_MINUTES))),
+            ),
+            next_loyal_reward="shield" if d.get("next_loyal_reward") == "shield" else "double_vote",
             voting_deadline_ts=d.get("voting_deadline_ts"),
+            killing_deadline_ts=d.get("killing_deadline_ts"),
+            kill_events=[dict(ev) for ev in d.get("kill_events", [])],
             loyal_mission=dict(d["loyal_mission"]) if d.get("loyal_mission") else None,
             loyal_mission_history=list(d.get("loyal_mission_history", [])),
             used_loyal_tasks=list(d.get("used_loyal_tasks", [])),
@@ -224,7 +269,7 @@ def compute_results(room: Room) -> dict:
     voters_by_pid: dict[str, list[str]] = {p.pid: [] for p in room.players.values()}
 
     for voter in room.players.values():
-        if not voter.voted:
+        if not voter.voted or voter.killed:
             continue
         weight = 2 if (voter.role == "loyal" and voter.double_vote) else 1
         for target_pid in voter.votes:
@@ -249,6 +294,10 @@ def compute_results(room: Room) -> dict:
         cutoff = 0
         unmasked_pids = set()
 
+    kill_by_killer_pid: dict[str, dict] = {
+        str(ev.get("killer_pid", "")): ev for ev in room.kill_events if ev.get("killer_pid")
+    }
+
     leaderboard = []
     winning_traitors = []
     traitors_summary = []
@@ -269,6 +318,10 @@ def compute_results(room: Room) -> dict:
             "voters": voters_by_pid[p.pid],
             "unmasked": unmasked,
             "double_vote": bool(p.role == "loyal" and p.double_vote),
+            "has_shield": bool(p.role == "loyal" and (p.has_shield or p.shield_used)),
+            "shield_used": bool(p.role == "loyal" and p.shield_used),
+            "killed": bool(p.killed),
+            "killed_by": p.killed_by,
         }
         if p.role == "traitor":
             total_t = len(p.assigned_tasks)
@@ -288,6 +341,15 @@ def compute_results(room: Room) -> dict:
             entry["tasks_total"] = total_t
             entry["all_tasks_done"] = all_done
             entry["won"] = won
+            kev = kill_by_killer_pid.get(p.pid)
+            entry["kill_event"] = (
+                {
+                    "victim_name": kev.get("victim_name", ""),
+                    "outcome": kev.get("outcome", ""),
+                }
+                if kev
+                else None
+            )
             traitors_summary.append(entry)
             if won:
                 winning_traitors.append(p.name)
@@ -297,10 +359,13 @@ def compute_results(room: Room) -> dict:
         {
             "pid": p.pid,
             "name": p.name,
+            "double_vote": bool(p.double_vote),
+            "has_shield": bool(p.has_shield or p.shield_used),
+            "shield_used": bool(p.shield_used),
             "missions": p.completed_loyal_missions,
         }
         for p in room.players.values()
-        if p.role == "loyal" and p.double_vote
+        if p.role == "loyal" and (p.double_vote or p.has_shield or p.shield_used or p.completed_loyal_missions)
     ]
 
     return {
@@ -310,15 +375,38 @@ def compute_results(room: Room) -> dict:
         "loyals_won": len(winning_traitors) == 0,
         "traitors": traitors_summary,
         "loyal_bonuses": loyal_bonuses,
+        "kill_events": room.kill_events,
         "leaderboard": leaderboard,
     }
 
 
+def _build_killable_loyals(room: Room, me: Player) -> list[dict]:
+    other_targets = {
+        p.kill_target_pid: p.name
+        for p in room.players.values()
+        if p is not me and p.role == "traitor" and p.all_tasks_done and p.kill_target_pid
+    }
+    return [
+        {
+            "pid": p.pid,
+            "name": p.name,
+            "targeted_by": other_targets.get(p.pid),
+        }
+        for p in room.players.values()
+        if p.role == "loyal" and p.traitor_offer != "pending"
+    ]
+
+
 def build_state_for(room: Room, me: Player | None = None, is_host: bool = False) -> dict:
-    if room.phase in ("night", "voting", "results"):
+    if room.phase == "voting":
+        alive_cnt = sum(1 for p in room.players.values() if not p.killed)
+        n_traitors = max(1, min(room.traitors, max(1, alive_cnt - 1))) if room.traitors > 0 else 0
+    elif room.phase in ("night", "killing", "results"):
         n_traitors = max(0, min(room.traitors, len(room.players)))
     else:
         n_traitors = min(room.traitors, room.max_traitors)
+
+    reveal_kills = room.phase in ("voting", "results")
 
     state: dict = {
         "type": "state",
@@ -328,7 +416,9 @@ def build_state_for(room: Room, me: Player | None = None, is_host: bool = False)
         "host_online": room.host_ws is not None,
         "server_now": time.time(),
         "vote_time": room.vote_time,
+        "loyal_mission_minutes": room.loyal_mission_minutes,
         "voting_deadline_ts": room.voting_deadline_ts,
+        "killing_deadline_ts": room.killing_deadline_ts,
         "traitors_count": n_traitors,
         "tasks_per_traitor": room.tasks_per_traitor,
         "players": [
@@ -339,6 +429,7 @@ def build_state_for(room: Room, me: Player | None = None, is_host: bool = False)
                 "online": p.ws is not None,
                 "tasks_ready": p.tasks_ready,
                 "voted": p.voted,
+                "killed": bool(p.killed) if reveal_kills else False,
             }
             for p in room.players.values()
         ],
@@ -357,7 +448,7 @@ def build_state_for(room: Room, me: Player | None = None, is_host: bool = False)
             state["my_submitted_tasks"] = []
             state["my_tasks_ready"] = True
 
-    elif room.phase in ("night", "voting"):
+    elif room.phase == "night":
         pending_count = sum(
             1
             for p in room.players.values()
@@ -365,11 +456,10 @@ def build_state_for(room: Room, me: Player | None = None, is_host: bool = False)
         )
         if is_host:
             state["role"] = "host"
-            if room.phase == "night" and room.loyal_mission is not None:
+            if room.loyal_mission is not None:
                 state["loyal_mission_expires_at"] = room.loyal_mission.get("expires_at")
         elif me is not None:
-            if room.phase == "night" and me.role == "loyal" and me.traitor_offer == "pending":
-                # Finché non accetta: non riceve né le task né i nomi degli altri traditori
+            if me.role == "loyal" and me.traitor_offer == "pending":
                 state["role"] = "traitor_offer"
                 state["traitor_offer"] = True
             else:
@@ -383,31 +473,65 @@ def build_state_for(room: Room, me: Player | None = None, is_host: bool = False)
                         if p.role == "traitor"
                     ]
                     state["pending_traitors_count"] = pending_count
+                    state["can_kill"] = me.all_tasks_done
+                    state["my_kill_target_pid"] = me.kill_target_pid if me.all_tasks_done else None
+                    state["killable_loyals"] = _build_killable_loyals(room, me) if me.all_tasks_done else []
                 else:
                     state["my_double_vote"] = bool(me.double_vote)
+                    state["my_has_shield"] = bool(me.has_shield)
                     lm = room.loyal_mission
                     if (
-                        room.phase == "night"
-                        and lm is not None
+                        lm is not None
                         and lm.get("player_token") == me.token
                         and time.time() < float(lm.get("expires_at", 0))
                     ):
                         state["loyal_mission"] = {
                             "id": lm["id"],
                             "text": lm["text"],
+                            "reward": str(lm.get("reward", "double_vote")),
+                            "duration_minutes": int(lm.get("duration_minutes", room.loyal_mission_minutes)),
                             "started_at": lm["started_at"],
                             "expires_at": lm["expires_at"],
                             "done": bool(lm.get("done")),
                             "report": str(lm.get("report", "")),
                         }
-        if room.phase == "voting":
-            state["voted_count"] = sum(1 for p in room.players.values() if p.voted)
-            if me is not None:
-                state["my_votes"] = me.votes
-                state["my_voted"] = me.voted
-            else:
-                state["my_votes"] = []
-                state["my_voted"] = True
+
+    elif room.phase == "killing":
+        eligible_killers = [p for p in room.players.values() if p.role == "traitor" and p.all_tasks_done]
+        state["kills_pending_count"] = sum(1 for p in eligible_killers if not p.kill_confirmed)
+        state["kills_total_count"] = len(eligible_killers)
+        if is_host:
+            state["role"] = "host"
+        elif me is not None:
+            state["role"] = me.role
+            can_kill = me.role == "traitor" and me.all_tasks_done
+            state["can_kill"] = can_kill
+            state["my_kill_target_pid"] = me.kill_target_pid if can_kill else None
+            state["my_kill_confirmed"] = bool(me.kill_confirmed) if can_kill else True
+            state["killable_loyals"] = _build_killable_loyals(room, me) if can_kill else []
+
+    elif room.phase == "voting":
+        alive_voters = [p for p in room.players.values() if not p.killed]
+        state["alive_voters_count"] = len(alive_voters)
+        state["voted_count"] = sum(1 for p in alive_voters if p.voted)
+        state["night_kills"] = {
+            "killed_names": [str(ev.get("victim_name", "")) for ev in room.kill_events if ev.get("outcome") == "killed"],
+            "shielded_count": sum(1 for ev in room.kill_events if ev.get("outcome") == "shielded"),
+        }
+        if is_host:
+            state["role"] = "host"
+            state["my_votes"] = []
+            state["my_voted"] = True
+            state["my_killed"] = False
+            state["my_shield_saved"] = False
+        elif me is not None:
+            state["role"] = me.role
+            state["my_double_vote"] = bool(me.role == "loyal" and me.double_vote)
+            state["my_has_shield"] = bool(me.role == "loyal" and me.has_shield)
+            state["my_shield_saved"] = bool(me.role == "loyal" and me.shield_used)
+            state["my_killed"] = bool(me.killed)
+            state["my_votes"] = me.votes
+            state["my_voted"] = me.voted
 
     elif room.phase == "results":
         state["role"] = "host" if is_host else (me.role if me is not None else "loyal")
@@ -434,23 +558,36 @@ async def broadcast(room: Room) -> None:
             pass
 
 
+def _reset_player_match_fields(p: Player) -> None:
+    p.submitted_tasks = []
+    p.tasks_ready = False
+    p.role = "loyal"
+    p.traitor_offer = "none"
+    p.assigned_tasks = []
+    p.double_vote = False
+    p.has_shield = False
+    p.shield_used = False
+    p.killed = False
+    p.killed_by = ""
+    p.kill_target_pid = None
+    p.kill_confirmed = False
+    p.completed_loyal_missions = []
+    p.votes = []
+    p.voted = False
+
+
 def start_tasks_phase(room: Room) -> tuple[bool, str]:
     if len(room.players) < 2:
         return False, "Servono almeno 2 invitati per iniziare."
     room.traitors = min(max(1, room.traitors), room.max_traitors)
     room.tasks_per_traitor = min(max(1, room.tasks_per_traitor), MAX_TASKS_PER_TRAITOR)
     for p in room.players.values():
-        p.submitted_tasks = []
-        p.tasks_ready = False
-        p.role = "loyal"
-        p.traitor_offer = "none"
-        p.assigned_tasks = []
-        p.double_vote = False
-        p.completed_loyal_missions = []
-        p.votes = []
-        p.voted = False
+        _reset_player_match_fields(p)
     room.voting_deadline_ts = None
+    room.killing_deadline_ts = None
+    room.kill_events = []
     room.loyal_mission = None
+    room.next_loyal_reward = "double_vote"
     room.loyal_mission_history = []
     room.used_loyal_tasks = []
     room.phase = "tasks"
@@ -547,37 +684,70 @@ def offer_traitor_to_random_candidate(room: Room, exclude_token: str | None = No
 
     chosen.traitor_offer = "pending"
     chosen.assigned_tasks = []
-    # Se il candidato scelto aveva la missione oraria da Leale, la riassegniamo a un altro Leale
+    # Se un Traditore aveva scelto come bersaglio kill questo giocatore, annulla il bersaglio
+    for p in room.players.values():
+        if p.kill_target_pid == chosen.pid:
+            p.kill_target_pid = None
+            p.kill_confirmed = False
+    # Se il candidato scelto aveva la missione periodica da Leale, riassegnala mantenendo lo stesso premio
     if room.loyal_mission is not None and room.loyal_mission.get("player_token") == chosen.token:
+        interrupted_reward = str(room.loyal_mission.get("reward", "double_vote"))
         room.loyal_mission = None
-        assign_hourly_loyal_mission(room)
+        assign_hourly_loyal_mission(room, preserve_reward=interrupted_reward)
     return chosen
 
 
+def recompute_loyal_bonuses(room: Room, player: Player) -> None:
+    """Aggiorna Voto Doppio e Scudo del Leale in base alle missioni completate e a quella attiva."""
+    if player.role != "loyal":
+        player.double_vote = False
+        player.has_shield = False
+        return
+    rewards = {str(m.get("reward", "double_vote")) for m in player.completed_loyal_missions}
+    lm = room.loyal_mission
+    if (
+        lm is not None
+        and lm.get("player_token") == player.token
+        and lm.get("done")
+    ):
+        rewards.add(str(lm.get("reward", "double_vote")))
+    player.double_vote = "double_vote" in rewards
+    player.has_shield = "shield" in rewards
+
+
 def archive_current_loyal_mission(room: Room) -> None:
-    """Archivia la missione oraria del Leale corrente se completata prima della scadenza."""
+    """Archivia la missione periodica del Leale corrente se completata prima della scadenza."""
     lm = room.loyal_mission
     if lm is None:
         return
     if lm.get("done"):
         p = room.players.get(lm.get("player_token", ""))
         if p is not None and p.role == "loyal":
-            p.double_vote = True
+            reward = str(lm.get("reward", "double_vote"))
             entry = {
                 "id": str(lm.get("id", "")),
                 "text": str(lm.get("text", "")),
                 "report": str(lm.get("report", "")),
+                "reward": reward,
             }
             existing = next((m for m in p.completed_loyal_missions if m.get("id") == entry["id"]), None)
             if existing is not None:
                 existing["report"] = entry["report"]
+                existing["reward"] = reward
             else:
                 p.completed_loyal_missions.append(entry)
+            if reward == "shield":
+                p.has_shield = True
+            else:
+                p.double_vote = True
     room.loyal_mission = None
 
 
-def assign_hourly_loyal_mission(room: Room) -> dict | None:
-    """Seleziona un Leale casuale (senza offerta traditore pendente) e gli assegna una task da 1 ora."""
+def assign_hourly_loyal_mission(room: Room, preserve_reward: str | None = None) -> dict | None:
+    """
+    Seleziona un Leale casuale (senza offerta traditore pendente) e gli assegna una task a tempo.
+    Alterna automaticamente tra una task per Voto Doppio (double_vote) e una per Scudo (shield).
+    """
     archive_current_loyal_mission(room)
 
     loyals = [
@@ -588,20 +758,30 @@ def assign_hourly_loyal_mission(room: Room) -> dict | None:
     if not loyals:
         return None
 
+    if preserve_reward in ("double_vote", "shield"):
+        reward = preserve_reward
+    else:
+        reward = "shield" if room.next_loyal_reward == "shield" else "double_vote"
+        room.next_loyal_reward = "double_vote" if reward == "shield" else "shield"
+
     rng = secrets.SystemRandom()
     history_set = set(room.loyal_mission_history)
 
-    # Priorità ai Leali che non hanno ancora avuto una missione oraria e non hanno già il voto 2x
-    fresh = [p for p in loyals if p.token not in history_set and not p.double_vote]
+    def needs_this_bonus(p: Player) -> bool:
+        return (not p.has_shield) if reward == "shield" else (not p.double_vote)
+
+    # Priorità ai Leali che non hanno ancora avuto una missione e non possiedono già questo specifico bonus
+    fresh = [p for p in loyals if p.token not in history_set and needs_this_bonus(p)]
     if not fresh:
-        fresh = [p for p in loyals if not p.double_vote]
+        fresh = [p for p in loyals if needs_this_bonus(p)]
     if not fresh:
         fresh = [p for p in loyals if p.token not in history_set]
     if not fresh:
         room.loyal_mission_history = []
         fresh = list(loyals)
 
-    chosen = rng.choice(fresh)
+    online_fresh = [p for p in fresh if p.ws is not None]
+    chosen = rng.choice(online_fresh or fresh)
     if chosen.token not in room.loyal_mission_history:
         room.loyal_mission_history.append(chosen.token)
 
@@ -633,28 +813,110 @@ def assign_hourly_loyal_mission(room: Room) -> dict | None:
         task_text = pick_fallback_task(list(used_lower))
 
     room.used_loyal_tasks.append(task_text)
+    duration_mins = max(MIN_LOYAL_MISSION_MINUTES, min(MAX_LOYAL_MISSION_MINUTES, room.loyal_mission_minutes))
     now = time.time()
     room.loyal_mission = {
         "id": f"lm_{secrets.token_hex(3)}",
         "player_token": chosen.token,
         "text": task_text,
+        "reward": reward,
+        "duration_minutes": duration_mins,
         "started_at": now,
-        "expires_at": now + LOYAL_MISSION_DURATION,
+        "expires_at": now + duration_mins * 60,
         "done": False,
         "report": "",
     }
     return room.loyal_mission
 
 
+def clear_invalid_kill_targets(room: Room) -> None:
+    """Pulisce eventuali bersagli kill non più validi (es. non più Leali o Traditore senza tutte le task)."""
+    valid_loyal_pids = {
+        p.pid for p in room.players.values() if p.role == "loyal" and p.traitor_offer != "pending"
+    }
+    for p in room.players.values():
+        if p.role != "traitor" or not p.all_tasks_done:
+            p.kill_target_pid = None
+            p.kill_confirmed = False
+        elif p.kill_target_pid is not None and p.kill_target_pid not in valid_loyal_pids:
+            p.kill_target_pid = None
+            p.kill_confirmed = False
+
+
 def finalize_pending_traitors(room: Room) -> None:
-    """Se iniziano le votazioni mentre un'offerta è ancora in sospeso, finalizza l'assegnazione."""
+    """Se finisce la notte mentre un'offerta è ancora in sospeso, finalizza l'assegnazione."""
     archive_current_loyal_mission(room)
     for p in room.players.values():
         if p.role == "loyal" and p.traitor_offer == "pending":
             p.role = "traitor"
             p.traitor_offer = "accepted"
             p.double_vote = False
+            p.has_shield = False
+            p.completed_loyal_missions = []
             assign_tasks_to_traitor(room, p)
+    clear_invalid_kill_targets(room)
+
+
+def execute_kills_and_open_voting(room: Room) -> None:
+    """Applica le kill dei Traditori che hanno completato tutte le task (tenendo conto degli Scudi) e apre il voto."""
+    clear_invalid_kill_targets(room)
+    room.killing_deadline_ts = None
+    room.kill_events = []
+
+    for p in room.players.values():
+        p.killed = False
+        p.killed_by = ""
+        p.shield_used = False
+
+    eligible_killers = [p for p in room.players.values() if p.role == "traitor" and p.all_tasks_done]
+    for killer in eligible_killers:
+        if not killer.kill_target_pid:
+            continue
+        victim = next(
+            (p for p in room.players.values() if p.pid == killer.kill_target_pid and p.role == "loyal"),
+            None,
+        )
+        if victim is None or victim.killed:
+            continue
+        if victim.has_shield or victim.shield_used:
+            victim.has_shield = False
+            victim.shield_used = True
+            room.kill_events.append({
+                "victim_pid": victim.pid,
+                "victim_name": victim.name,
+                "killer_pid": killer.pid,
+                "killer_name": killer.name,
+                "outcome": "shielded",
+            })
+        else:
+            victim.killed = True
+            victim.killed_by = killer.name
+            room.kill_events.append({
+                "victim_pid": victim.pid,
+                "victim_name": victim.name,
+                "killer_pid": killer.pid,
+                "killer_name": killer.name,
+                "outcome": "killed",
+            })
+
+    alive_loyals = [p for p in room.players.values() if p.role == "loyal" and not p.killed]
+    if not alive_loyals:
+        # Nessun Leale rimasto in vita per votare: si passa direttamente ai risultati!
+        room.phase = "results"
+    else:
+        room.phase = "voting"
+
+
+def begin_killing_or_voting(room: Room) -> None:
+    """Passa dalla notte alla fase kill (se ci sono Traditori idonei che non hanno ancora scelto) o direttamente al voto."""
+    finalize_pending_traitors(room)
+    eligible_killers = [p for p in room.players.values() if p.role == "traitor" and p.all_tasks_done]
+    killable_loyals = [p for p in room.players.values() if p.role == "loyal"]
+    if not eligible_killers or not killable_loyals or all(k.kill_confirmed for k in eligible_killers):
+        execute_kills_and_open_voting(room)
+    else:
+        room.phase = "killing"
+        room.killing_deadline_ts = time.time() + KILL_PHASE_TIMEOUT_SEC
 
 
 def start_night_phase(room: Room) -> tuple[bool, str]:
@@ -678,12 +940,21 @@ def start_night_phase(room: Room) -> tuple[bool, str]:
         p.traitor_offer = "pending" if p.token in chosen_candidates else "none"
         p.assigned_tasks = []
         p.double_vote = False
+        p.has_shield = False
+        p.shield_used = False
+        p.killed = False
+        p.killed_by = ""
+        p.kill_target_pid = None
+        p.kill_confirmed = False
         p.completed_loyal_missions = []
         p.votes = []
         p.voted = False
 
     room.voting_deadline_ts = compute_next_occurrence_ts(room.vote_time)
+    room.killing_deadline_ts = None
+    room.kill_events = []
     room.loyal_mission = None
+    room.next_loyal_reward = "double_vote"
     room.loyal_mission_history = []
     room.used_loyal_tasks = []
     room.phase = "night"
@@ -792,17 +1063,12 @@ def join_player(room: Room, data: dict) -> tuple[Player | None, str | None]:
 def reset_room_to_lobby(room: Room) -> None:
     """Riporta la stanza in lobby mantenendo gli invitati rimasti."""
     for p in room.players.values():
-        p.submitted_tasks = []
-        p.tasks_ready = False
-        p.role = "loyal"
-        p.traitor_offer = "none"
-        p.assigned_tasks = []
-        p.double_vote = False
-        p.completed_loyal_missions = []
-        p.votes = []
-        p.voted = False
+        _reset_player_match_fields(p)
     room.voting_deadline_ts = None
+    room.killing_deadline_ts = None
+    room.kill_events = []
     room.loyal_mission = None
+    room.next_loyal_reward = "double_vote"
     room.loyal_mission_history = []
     room.used_loyal_tasks = []
     room.phase = "lobby"
@@ -835,24 +1101,27 @@ def kick_player_from_room(room: Room, target_pid: str) -> tuple[bool, str]:
             start_night_phase(room)
         return True, ""
 
-    if room.phase in ("night", "voting"):
+    if room.phase in ("night", "killing", "voting"):
         if len(room.players) < 2:
             reset_room_to_lobby(room)
             return True, ""
+
+        for p in room.players.values():
+            if p.kill_target_pid == target.pid:
+                p.kill_target_pid = None
+                p.kill_confirmed = False
 
         if room.phase == "night":
             accepted_tr = sum(1 for p in room.players.values() if p.role == "traitor")
             pending_list = [
                 p for p in room.players.values() if p.role == "loyal" and p.traitor_offer == "pending"
             ]
-            # Se l'espulso aveva un'offerta in sospeso e c'è spazio, passa l'offerta a un altro invitato
             if target.role == "loyal" and target.traitor_offer == "pending":
                 if accepted_tr + len(pending_list) < min(room.traitors, len(room.players) - 1):
                     new_cand = offer_traitor_to_random_candidate(room)
                     if new_cand is not None:
                         pending_list.append(new_cand)
 
-            # Garantisce che resti sempre almeno 1 Leale senza offerta pendente
             while accepted_tr + len(pending_list) >= len(room.players) and pending_list:
                 cancelled = pending_list.pop()
                 cancelled.traitor_offer = "none"
@@ -867,30 +1136,49 @@ def kick_player_from_room(room: Room, target_pid: str) -> tuple[bool, str]:
                 return True, ""
             room.traitors = total_slots
             if room.loyal_mission is not None and room.loyal_mission.get("player_token") == target.token:
+                interrupted_reward = str(room.loyal_mission.get("reward", "double_vote"))
                 room.loyal_mission = None
-                assign_hourly_loyal_mission(room)
+                assign_hourly_loyal_mission(room, preserve_reward=interrupted_reward)
+            return True, ""
+
+        if room.phase == "killing":
+            actual_traitors = sum(1 for p in room.players.values() if p.role == "traitor")
+            actual_loyals = len(room.players) - actual_traitors
+            if actual_loyals == 0:
+                reset_room_to_lobby(room)
+                return True, ""
+            if actual_traitors == 0:
+                room.traitors = 0
+                room.phase = "results"
+                return True, ""
+            room.traitors = actual_traitors
+            eligible_killers = [p for p in room.players.values() if p.role == "traitor" and p.all_tasks_done]
+            if not eligible_killers or all(k.kill_confirmed for k in eligible_killers):
+                execute_kills_and_open_voting(room)
             return True, ""
 
         actual_traitors = sum(1 for p in room.players.values() if p.role == "traitor")
-        actual_loyals = len(room.players) - actual_traitors
-        if actual_loyals == 0:
+        alive_loyals = sum(1 for p in room.players.values() if p.role == "loyal" and not p.killed)
+        if alive_loyals == 0 and sum(1 for p in room.players.values() if p.role == "loyal") == 0:
             reset_room_to_lobby(room)
             return True, ""
-        if actual_traitors == 0:
-            room.traitors = 0
+        if actual_traitors == 0 or alive_loyals == 0:
+            room.traitors = actual_traitors
             room.phase = "results"
             return True, ""
 
         room.traitors = actual_traitors
-        for p in room.players.values():
+        alive_voters = [p for p in room.players.values() if not p.killed]
+        n_req = max(1, min(room.traitors, max(1, len(alive_voters) - 1)))
+        for p in alive_voters:
             if target.pid in p.votes:
                 p.votes = [pid for pid in p.votes if pid != target.pid]
             if p.voted:
-                if len(p.votes) > room.traitors:
-                    p.votes = p.votes[:room.traitors]
-                elif len(p.votes) < room.traitors:
+                if len(p.votes) > n_req:
+                    p.votes = p.votes[:n_req]
+                elif len(p.votes) < n_req:
                     p.voted = False
-        if all(p.voted for p in room.players.values()):
+        if alive_voters and all(p.voted for p in alive_voters):
             room.phase = "results"
         return True, ""
 
@@ -937,6 +1225,23 @@ def handle_host_action(room: Room, data: dict) -> tuple[bool, str]:
         room.vote_time = value
         return True, ""
 
+    if kind == "set_loyal_mission_interval" and room.phase in ("lobby", "setup", "night"):
+        value = data.get("minutes")
+        if type(value) is not int or not (MIN_LOYAL_MISSION_MINUTES <= value <= MAX_LOYAL_MISSION_MINUTES):
+            return (
+                False,
+                f"Inserisci un intervallo tra {MIN_LOYAL_MISSION_MINUTES} e {MAX_LOYAL_MISSION_MINUTES} minuti.",
+            )
+        room.loyal_mission_minutes = value
+        if room.phase == "night" and room.loyal_mission is not None:
+            started = float(room.loyal_mission.get("started_at", time.time()))
+            new_expires = started + value * 60
+            room.loyal_mission["duration_minutes"] = value
+            room.loyal_mission["expires_at"] = new_expires
+            if time.time() >= new_expires:
+                assign_hourly_loyal_mission(room)
+        return True, ""
+
     if kind == "start_tasks" and room.phase in ("lobby", "setup"):
         return start_tasks_phase(room)
 
@@ -944,8 +1249,11 @@ def handle_host_action(room: Room, data: dict) -> tuple[bool, str]:
         return start_night_phase(room)
 
     if kind == "start_voting_now" and room.phase == "night":
-        finalize_pending_traitors(room)
-        room.phase = "voting"
+        begin_killing_or_voting(room)
+        return True, ""
+
+    if kind == "skip_killing_to_voting" and room.phase == "killing":
+        execute_kills_and_open_voting(room)
         return True, ""
 
     if kind == "extend_time" and room.phase == "night":
@@ -999,6 +1307,13 @@ def handle_player_action(room: Room, player: Player, data: dict) -> tuple[bool, 
         if bool(data.get("accept")):
             player.role = "traitor"
             player.traitor_offer = "accepted"
+            player.double_vote = False
+            player.has_shield = False
+            player.completed_loyal_missions = []
+            for p in room.players.values():
+                if p.kill_target_pid == player.pid:
+                    p.kill_target_pid = None
+                    p.kill_confirmed = False
             assign_tasks_to_traitor(room, player)
         else:
             player.role = "loyal"
@@ -1012,26 +1327,69 @@ def handle_player_action(room: Room, player: Player, data: dict) -> tuple[bool, 
         for t in player.assigned_tasks:
             if t.get("id") == task_id:
                 t["done"] = not bool(t.get("done"))
+                if not player.all_tasks_done:
+                    player.kill_target_pid = None
+                    player.kill_confirmed = False
                 return True, ""
         return False, ""
+
+    if kind == "set_kill_target" and room.phase in ("night", "killing") and player.role == "traitor":
+        if not player.all_tasks_done:
+            return False, "Devi completare tutte le tue task per poter effettuare una kill."
+        target_pid = str(data.get("target_pid") or "").strip()
+        if not target_pid:
+            player.kill_target_pid = None
+            player.kill_confirmed = room.phase == "killing"
+        else:
+            victim = next(
+                (
+                    p
+                    for p in room.players.values()
+                    if p.pid == target_pid and p.role == "loyal" and p.traitor_offer != "pending"
+                ),
+                None,
+            )
+            if victim is None:
+                return False, "Puoi scegliere solo un giocatore dalla lista dei Leali."
+            other_targets = {
+                p.kill_target_pid
+                for p in room.players.values()
+                if p is not player and p.role == "traitor" and p.all_tasks_done and p.kill_target_pid
+            }
+            available_loyals = [
+                p for p in room.players.values() if p.role == "loyal" and p.traitor_offer != "pending"
+            ]
+            if target_pid in other_targets and any(l.pid not in other_targets for l in available_loyals):
+                return False, "Questo Leale è già nel mirino di un altro Traditore: scegli un'altra vittima."
+            player.kill_target_pid = target_pid
+            player.kill_confirmed = True
+
+        if room.phase == "killing":
+            eligible_killers = [p for p in room.players.values() if p.role == "traitor" and p.all_tasks_done]
+            if all(k.kill_confirmed for k in eligible_killers):
+                execute_kills_and_open_voting(room)
+        return True, ""
 
     if kind == "toggle_loyal_mission" and room.phase == "night" and player.role == "loyal":
         lm = room.loyal_mission
         if lm is None or lm.get("player_token") != player.token:
-            return False, "Non hai nessuna missione oraria attiva in questo momento."
+            return False, "Non hai nessuna missione attiva in questo momento."
         if time.time() >= float(lm.get("expires_at", 0)):
-            return False, "Tempo scaduto! L'ora per completare e reportare la task è terminata."
+            return False, "Tempo scaduto! Il tempo per completare e reportare la task è terminato."
         new_done = not bool(lm.get("done"))
         lm["done"] = new_done
-        player.double_vote = new_done or bool(player.completed_loyal_missions)
+        recompute_loyal_bonuses(room, player)
         return True, ""
 
     if kind == "cast_votes" and room.phase == "voting":
+        if player.killed:
+            return False, "Sei stato eliminato dai Traditori e non puoi partecipare al voto."
         raw_targets = data.get("targets")
         if not isinstance(raw_targets, list):
             return False, "Selezione voti non valida."
-        n_required = min(room.traitors, room.max_traitors)
-        valid_pids = {p.pid for p in room.players.values() if p.pid != player.pid}
+        alive_voters = [p for p in room.players.values() if not p.killed]
+        n_required = max(1, min(room.traitors, max(1, len(alive_voters) - 1)))
+        valid_pids = {p.pid for p in room.players.values() if p.pid != player.pid and not p.killed}
         chosen: list[str] = []
         for pid in raw_targets:
             if isinstance(pid, str) and pid in valid_pids and pid not in chosen:
@@ -1041,20 +1399,21 @@ def handle_player_action(room: Room, player: Player, data: dict) -> tuple[bool, 
             return False, f"Devi selezionare esattamente {n_required} {parola}."
         player.votes = chosen
         player.voted = True
-        if all(p.voted for p in room.players.values()):
+        if alive_voters and all(p.voted for p in alive_voters):
             room.phase = "results"
         return True, ""
 
     return False, ""
 
 
-async def close_room_by_host(room: Room) -> None:
-    """Chiude definitivamente la stanza quando l'host esce volontariamente."""
+async def close_room_by_host(room: Room, close_code: int = 4002) -> None:
+    """Chiude definitivamente la stanza quando l'host esce o termina la partita."""
     rooms.pop(room.code, None)
     save_rooms()
     for p in list(room.players.values()):
-        if p.ws is not None:
-            asyncio.create_task(p.ws.close(code=4002))
+        old_ws, p.ws = p.ws, None
+        if old_ws is not None:
+            asyncio.create_task(old_ws.close(code=close_code))
 
 
 async def websocket(request: web.Request) -> web.WebSocketResponse:
@@ -1112,6 +1471,10 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
                         asyncio.create_task(old.close(code=4000))
                     await broadcast(room)
 
+            elif data.get("type") == "end_game" and is_host_conn and room is not None:
+                await close_room_by_host(room, close_code=4003)
+                break
+
             elif data.get("type") == "leave" and room is not None:
                 if is_host_conn:
                     await close_room_by_host(room)
@@ -1159,7 +1522,7 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
 
                 if (
                     data.get("type") == "set_task_report"
-                    and room.phase in ("night", "voting")
+                    and room.phase in ("night", "killing", "voting")
                     and player.role == "traitor"
                 ):
                     task_id = str(data.get("task_id") or "")
@@ -1211,14 +1574,19 @@ async def background_ticker() -> None:
         now = time.time()
 
         for room in list(rooms.values()):
+            if room.phase == "killing":
+                if room.killing_deadline_ts is not None and now >= room.killing_deadline_ts:
+                    execute_kills_and_open_voting(room)
+                    await broadcast(room)
+                continue
+
             if room.phase != "night":
                 continue
             if (
                 room.voting_deadline_ts is not None
                 and now >= room.voting_deadline_ts
             ):
-                finalize_pending_traitors(room)
-                room.phase = "voting"
+                begin_killing_or_voting(room)
                 await broadcast(room)
             elif (
                 room.loyal_mission is not None

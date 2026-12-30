@@ -7,7 +7,7 @@
   <link rel="icon" href="data:,">
   <link rel="preload" as="image" href="/static/img/villaggio.jpg">
   <link rel="preload" as="image" href="/static/img/pergamena.png">
-  <link rel="stylesheet" href="/static/css/style.css?v=11">
+  <link rel="stylesheet" href="/static/css/style.css?v=13">
 </head>
 <body class="at-home">
   <!-- Bagliori sopra le stelle dell'immagine: left/top sono percentuali dell'immagine -->
@@ -124,6 +124,19 @@
           <input id="vote-time" class="time-input" type="time" value="01:00" required>
         </div>
 
+        <div class="setup-field">
+          <label for="loyal-mission-mins">Task bonus Leali ogni (minuti)</label>
+          <div class="stepper">
+            <button type="button" id="loyal-mins-dec" class="step-btn" aria-label="Meno minuti">−</button>
+            <input id="loyal-mission-mins" class="compact-input" type="text" inputmode="numeric" maxlength="3" autocomplete="off">
+            <button type="button" id="loyal-mins-inc" class="step-btn" aria-label="Più minuti">+</button>
+          </div>
+          <div class="preset-row">
+            <button type="button" class="preset-chip" data-loyal-preset="30">30 min</button>
+            <button type="button" class="preset-chip" data-loyal-preset="60">1 ora</button>
+          </div>
+        </div>
+
         <button id="start-from-setup">Avvia inserimento task</button>
         <button id="close-setup" type="button" class="secondary">Torna ai giocatori</button>
       </div>
@@ -194,9 +207,18 @@
       </div>
     </section>
 
+    <!-- 8b. Fase Kill prima delle Votazioni -->
+    <section id="killing" hidden>
+      <div class="parchment-scroll">
+        <div id="killing-body" class="subview"></div>
+      </div>
+    </section>
+
     <!-- 9. Fase Votazioni (ore 01:00) -->
     <section id="voting" hidden>
       <div class="parchment-scroll">
+        <div id="voting-kills-banner" class="kills-summary-box" hidden></div>
+
         <div id="voting-ballot" class="subview">
           <h2>La Tavola Rotonda</h2>
           <p id="voting-double-badge" class="double-vote-banner" hidden></p>
@@ -204,6 +226,14 @@
           <p id="voting-counter" class="progress-badge"></p>
           <ul id="suspects-list" class="ballot-list"></ul>
           <button type="button" id="cast-votes-btn" disabled>Sigilla il Voto</button>
+        </div>
+
+        <div id="voting-killed" class="subview" hidden>
+          <span class="role-pill traitor">💀 Eliminato</span>
+          <h2>Non puoi votare</h2>
+          <p class="small-note">Un Traditore ha completato tutte le sue task e ti ha eliminato prima della Tavola Rotonda. Attendi l'esito delle votazioni!</p>
+          <p id="killed-voting-progress" class="progress-badge"></p>
+          <p id="killed-voting-missing" class="small-note"></p>
         </div>
 
         <div id="voting-done" class="subview" hidden>
@@ -230,7 +260,7 @@
         </div>
 
         <div id="loyal-bonuses-block" class="results-block" hidden>
-          <h3>⚡ Leali con Voto Doppio (2x)</h3>
+          <h3>⚡🛡️ Bonus dei Leali (Voto 2x & Scudi)</h3>
           <div id="loyal-bonuses-list" class="traitors-cards"></div>
         </div>
 
@@ -246,6 +276,6 @@
 
     <p id="message" role="alert"></p>
   </main>
-  <script src="/static/js/app.js?v=11"></script>
+  <script src="/static/js/app.js?v=13"></script>
 </body>
 </html>
